@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle, Camera, Check, CircleCheck, Clock, Download, FileText, FolderOpen,
+  AlertTriangle, Camera, Check, CircleCheck, Clock, Download, FileSpreadsheet, FileText, FolderOpen,
   Loader2, Package, Pencil, Search, X, XCircle,
 } from 'lucide-react';
 import { useApp } from '../../lib/context';
@@ -9,6 +9,7 @@ import {
   prepareInvoiceFile, blobToBase64, invoiceWarnings, DOC_TYPE_LABELS,
 } from '../../lib/invoiceFiles';
 import { buildInvoiceZip, saveBlob } from '../../lib/invoiceZip';
+import { buildInvoiceXlsx } from '../../lib/invoiceXlsx';
 import DeliveryPanel from './DeliveryPanel';
 import LedgerReconcile from './LedgerReconcile';
 import CardReconcile from './CardReconcile';
@@ -501,6 +502,22 @@ export default function SupplierInvoices() {
     }
   }
 
+  // The month's invoices (the rows on screen) as an Excel sheet: amounts and
+  // dates as real values, a totals row, filters on the header.
+  const [exporting, setExporting] = useState(false);
+  async function downloadXlsx() {
+    if (!rows?.length) return;
+    setExporting(true);
+    try {
+      const blob = await buildInvoiceXlsx(rows, { booked: booked.size ? booked : undefined, sheetName: `חשבוניות ${month}` });
+      saveBlob(blob, `חשבוניות-ספקים_${month}.xlsx`);
+    } catch (e) {
+      showToast(e.message, 'error');
+    } finally {
+      setExporting(false);
+    }
+  }
+
   const canEditRow = (r) => isAdmin || (!isBookkeeper && r.uploaded_by === user?.id && r.status === 'pending_review');
   const readyRows = (rows || []).filter((r) => canEditRow(r) && readyToApprove(r));
   const [approvingAll, setApprovingAll] = useState(false);
@@ -552,6 +569,12 @@ export default function SupplierInvoices() {
               <button type="button" className="btn primary sm" disabled={approvingAll} onClick={approveAllReady}>
                 <Check aria-hidden="true" />
                 {approvingAll ? 'באישור…' : `אישור ${readyRows.length} שנקראו בלי בעיות`}
+              </button>
+            )}
+            {seesAll && rows?.length > 0 && (
+              <button type="button" className="btn sm" disabled={exporting} onClick={downloadXlsx}>
+                <FileSpreadsheet aria-hidden="true" />
+                {exporting ? 'הכנת Excel…' : 'הורדה לאקסל'}
               </button>
             )}
             {seesAll && rows?.length > 0 && (
