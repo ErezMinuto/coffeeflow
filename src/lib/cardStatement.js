@@ -17,6 +17,7 @@
 // breaks ties.
 
 import { namesMatch, findReversals } from './ledgerReconcile';
+import { reconcileCardSuppliers } from './supplierLedger';
 
 const MONTHS = ['ינואר', 'פברואר', 'מרץ', 'אפריל', 'מאי', 'יוני', 'יולי', 'אוגוסט', 'ספטמבר', 'אוקטובר', 'נובמבר', 'דצמבר'];
 const clean = (s) => String(s ?? '').replace(/[‎‏]/g, '').replace(/\s+/g, ' ').trim();
@@ -85,6 +86,30 @@ export function parseCardStatement(html) {
   }
   if (!lines.length) throw new Error('לא נמצאו עסקאות בקובץ');
   return { card, period_month, lines, total_charged: total_charged == null ? null : Math.round(total_charged * 100) / 100 };
+}
+
+/**
+ * Purchases made in month `ym` (YYYY-MM) from the card statements that hold
+ * them (billing months ym and ym+1), once each: an installment
+ * purchase shows in every statement it is billed in, with the same purchase
+ * date and amount. The earlier billing month wins. Two identical purchases in
+ * ONE statement are both real and both kept.
+ */
+export function purchasesOfMonth(imports, lines, ym) {
+  const [y, m] = ym.split('-').map(Number);
+  const first = `${ym}-01`, last = `${ym}-${String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, '0')}`;
+  const imp = Object.fromEntries(imports.map((i) => [i.id, i]));
+  const order = [...lines].sort((a, b) => String(imp[a.import_id]?.period_month).localeCompare(String(imp[b.import_id]?.period_month)));
+  const firstImport = new Map();
+  const out = [];
+  for (const l of order) {
+    if (!l.txn_date || l.txn_date < first || l.txn_date > last) continue;
+    const k = `${imp[l.import_id]?.account_label}|${l.txn_date}|${l.merchant}|${Number(l.txn_amount).toFixed(2)}`;
+    if (firstImport.has(k) && firstImport.get(k) !== l.import_id) continue;
+    firstImport.set(k, l.import_id);
+    out.push(l);
+  }
+  return out.sort((a, b) => String(a.txn_date).localeCompare(String(b.txn_date)));
 }
 
 const dayDiff = (a, b) => (a && b ? Math.abs(Date.parse(a) - Date.parse(b)) / 86400000 : Infinity);
@@ -169,4 +194,42 @@ export function reconcileCardLedger(cardLines, ledgerLines, periods) {
     }
   }
   return { booked, notBooked: checkable.filter((c) => !done.has(c)), outside };
+}
+
+/**
+ * Card charges vs every ledger covering them, either layout (suppliers ledger:
+ * supplierLedger.reconcileCardSuppliers; expense accounts ledger:
+ * reconcileCardLedger). ledgers: [{ period_from, period_to, kind, lines }].
+ * → { booked: [{ card, bookings, rule }], differs, noAccount, notBooked, outside },
+ *   each charge in exactly one list.
+ */
+export function checkCardAgainstLedgers(rows, ledgers) {
+  const sup = ledgers.filter((l) => l.kind === 'suppliers');
+  const exp = ledgers.filter((l) => l.kind === 'expenses');
+  const periods = ledgers.map((l) => ({ from: l.period_from, to: l.period_to }));
+  const inPeriod = (d) => !!d && periods.some((p) => d >= p.from && d <= p.to);
+  const out = { booked: [], differs: [], noAccount: [], notBooked: [], outside: rows.filter((c) => !inPeriod(c.txn_date)) };
+  let open = rows.filter((c) => inPeriod(c.txn_date));
+
+  if (sup.length) {
+    const r = reconcileCardSuppliers(open, sup.flatMap((l) => l.lines), sup.map((l) => ({ from: l.period_from, to: l.period_to })));
+    out.booked.push(...r.booked);
+    out.differs.push(...r.differs);
+    out.noAccount.push(...r.noAccount);
+    open = r.outside;   // dated in an expense ledger's period only
+  }
+  if (exp.length) {
+    const pending = [...open, ...out.differs.map((d) => d.card), ...out.noAccount.map((n) => n.card)];
+    const r = reconcileCardLedger(pending, exp.flatMap((l) => l.lines), exp.map((l) => ({ from: l.period_from, to: l.period_to })));
+    const bookedHere = new Set(r.booked.map((b) => b.card));
+    out.booked.push(...r.booked.map((b) => ({
+      card: b.card, rule: b.rule, bookings: [{ line: b.line, kind: 'line', value: b.line.amount, name: b.line.details }],
+    })));
+    out.differs = out.differs.filter((d) => !bookedHere.has(d.card));
+    out.noAccount = out.noAccount.filter((n) => !bookedHere.has(n.card));
+    out.notBooked.push(...r.notBooked.filter((c) => open.includes(c)));
+  } else {
+    out.notBooked.push(...open);   // only possible if a supplier ledger left some unchecked
+  }
+  return out;
 }

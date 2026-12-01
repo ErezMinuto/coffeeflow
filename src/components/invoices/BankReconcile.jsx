@@ -3,6 +3,7 @@ import { Trash2, Upload } from 'lucide-react';
 import { useApp } from '../../lib/context';
 import { supabase } from '../../lib/supabase';
 import { parseBankStatement, reconcileBankLedger, reconcileBankInvoices, CATEGORIES } from '../../lib/bankStatement';
+import { ledgerKind, reconcileBankSuppliers } from '../../lib/supplierLedger';
 
 // ── Bank-account statements (admin + bookkeeper) ────────────────────────────
 // Upload the account's movements (Leumi "תנועות עו"ש", .xls). Lines go to
@@ -11,7 +12,9 @@ import { parseBankStatement, reconcileBankLedger, reconcileBankInvoices, CATEGOR
 //   • card settlements are checked against the uploaded card statements' totals
 //   • every supplier payment is checked against the bookkeeper's ledgers
 //     (booked?) and against supplier_invoices (invoice / receipt in the system?)
-// Rules: src/lib/bankStatement.js.
+// Two ledger layouts, detected from the lines: the suppliers ledger (from Oct
+// 2026, src/lib/supplierLedger.js) and the expense accounts ledger (Sept 2026,
+// src/lib/bankStatement.js).
 
 const money = (v) => (v == null || v === '' ? '—' : Number(v).toLocaleString('he-IL', { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
 const dateIL = (d) => (d ? d.split('-').reverse().join('/') : '—');
@@ -61,7 +64,26 @@ export default function BankReconcile({ month }) {
         ledgerLines = (ll || []).map((l) => ({ ...l, amount: Number(l.amount) }));
       }
       const periods = ledgers.map((i) => ({ from: i.period_from, to: i.period_to }));
-      const ledger = reconcileBankLedger(payments, ledgerLines, periods);
+      // Suppliers-ledger periods first, then the expense ledgers for what is left.
+      const kindOf = Object.fromEntries(ledgers.map((i) => [i.id, ledgerKind(ledgerLines.filter((l) => l.import_id === i.id))]));
+      const part = (kind) => ({
+        lines: ledgerLines.filter((l) => kindOf[l.import_id] === kind),
+        periods: ledgers.filter((i) => kindOf[i.id] === kind).map((i) => ({ from: i.period_from, to: i.period_to })),
+      });
+      const sup = part('suppliers'), exp = part('expenses');
+      const ledger = { booked: [], notBooked: [] };
+      let open = payments;
+      if (sup.periods.length) {
+        const r = reconcileBankSuppliers(open, sup.lines, sup.periods);
+        ledger.booked.push(...r.booked);
+        ledger.notBooked.push(...r.notBooked);
+        open = r.outside;
+      }
+      if (exp.periods.length) {
+        const r = reconcileBankLedger(open, exp.lines, exp.periods);
+        ledger.booked.push(...r.booked.map((m) => ({ payment: m.payment, bookings: [{ line: m.line, name: m.line.details, value: m.line.amount }] })));
+        ledger.notBooked.push(...r.notBooked);
+      }
       const prevCovered = periods.some((p) => p.from.slice(0, 7) <= prevMonth(month) && p.to.slice(0, 7) >= prevMonth(month));
 
       const { data: invoices, error: iErr } = await supabase.from('supplier_invoices').select('*')
@@ -79,7 +101,7 @@ export default function BankReconcile({ month }) {
         cardStatements = cs || [];
       }
 
-      const bookedBy = new Map(ledger.booked.map((m) => [m.payment.id, m.line]));
+      const bookedBy = new Map(ledger.booked.map((m) => [m.payment.id, m.bookings]));
       const invoicesBy = new Map(inv.matches.map((m) => [m.payment.id, m.invoices]));
       setState({
         loading: false, imp, lines, payments, ledgersLoaded: ledgers.length > 0, prevCovered,
@@ -233,7 +255,7 @@ export default function BankReconcile({ month }) {
                 </tr></thead>
                 <tbody>
                   {s.payments.map((p) => {
-                    const line = s.bookedBy.get(p.id);
+                    const line = s.bookedBy.get(p.id);   // the ledger bookings it was found in
                     const invs = s.invoicesBy.get(p.id);
                     return (
                       <tr key={p.id} className={(!line && s.notBookedIds.has(p.id)) || !invs ? 'is-flagged' : undefined}>
@@ -242,7 +264,7 @@ export default function BankReconcile({ month }) {
                         <td className="inv-muted">{p.reference}</td>
                         <td className="end amt">{money(p.amount)}</td>
                         <td>
-                          {line ? <span className="inv-status"><span className="dot ok" aria-hidden="true" /><span className="inv-hint num">{line.details} · {dateIL(line.doc_date)} · ₪{money(line.amount)}</span></span>
+                          {line ? <span className="inv-status"><span className="dot ok" aria-hidden="true" /><span className="inv-hint num">{line.map((b) => `${b.name || ''} · ${dateIL(b.line.doc_date)} · ₪${money(b.value)}`).join(' + ')}</span></span>
                             : s.notBookedIds.has(p.id) ? <span className="inv-status is-danger"><span className="dot danger" aria-hidden="true" />לא נמצא</span>
                             : <span className="inv-status"><span className="dot" aria-hidden="true" /><span className="inv-hint">לא נבדק</span></span>}
                         </td>
