@@ -3,6 +3,7 @@ import { AlertTriangle, ChevronDown, FileText, Trash2, Upload } from 'lucide-rea
 import { useApp } from '../../lib/context';
 import { supabase } from '../../lib/supabase';
 import { readXlsxRows, parseLedger, reconcile } from '../../lib/ledgerReconcile';
+import { ledgerKind, supplierLinesForInvoices } from '../../lib/supplierLedger';
 
 // ── Reconciliation against the bookkeeper's ledger (admin + bookkeeper) ─────
 // Upload the Hashavshevet כרטסת for a period (Excel); the lines are stored in
@@ -91,7 +92,10 @@ export default function LedgerReconcile({ month, onBooked }) {
       ]);
       if (lErr) throw lErr;
       if (iErr) throw iErr;
-      const lineRows = (lines || []).map((l) => ({ ...l, amount: Number(l.amount) }));
+      let lineRows = (lines || []).map((l) => ({ ...l, amount: Number(l.amount) }));
+      // A suppliers ledger books invoices as negative totals incl. VAT; the
+      // matcher wants them positive, one line per invoice.
+      if (ledgerKind(lineRows) === 'suppliers') lineRows = supplierLinesForInvoices(lineRows);
       const result = reconcile(invoices || [], lineRows, { from: imp.period_from, to: imp.period_to });
       setState({ loading: false, imp, result });
       onBooked?.(new Set(result.matches.map((m) => m.invoice.id)));
@@ -115,7 +119,8 @@ export default function LedgerReconcile({ month, onBooked }) {
       const { data: same, error: sErr } = await supabase.from('ledger_imports').select('id')
         .eq('period_from', parsed.period_from).eq('period_to', parsed.period_to);
       if (sErr) throw sErr;
-      const msg = `כרטסת ${dateIL(parsed.period_from)} – ${dateIL(parsed.period_to)}, ${parsed.lines.length} תנועות.`
+      const kindLabel = ledgerKind(parsed.lines) === 'suppliers' ? 'כרטסת ספקים' : 'כרטסת הוצאות';
+      const msg = `${kindLabel} ${dateIL(parsed.period_from)} – ${dateIL(parsed.period_to)}, ${parsed.lines.length} תנועות.`
         + (same?.length ? '\nכבר הועלתה כרטסת לאותה תקופה, והיא תוחלף.' : '') + '\n\nלייבא?';
       if (!window.confirm(msg)) return;
 

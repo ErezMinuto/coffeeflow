@@ -1,4 +1,4 @@
-import { parseCardStatement, reconcileCard, reconcileCardLedger, toAmount, toDate } from './cardStatement';
+import { parseCardStatement, purchasesOfMonth, reconcileCard, reconcileCardLedger, toAmount, toDate } from './cardStatement';
 
 // Shaped like a Bank Leumi card export (HTML saved as .xls), made-up values.
 const HTML = `<html dir="RTL"><body>
@@ -104,5 +104,30 @@ describe('reconcileCardLedger', () => {
   test('same amount, no name match, more than 3 days apart: not booked', () => {
     const r = reconcileCardLedger([C('2026-09-01', 100, 'א')], [L('2026-09-06', 100, 'ב')], sept);
     expect(r.notBooked).toHaveLength(1);
+  });
+});
+
+describe('purchasesOfMonth', () => {
+  const imports = [
+    { id: 'oct', account_label: '7113', period_month: '2026-10-01' },
+    { id: 'nov', account_label: '7113', period_month: '2026-11-01' },
+  ];
+  const l = (import_id, txn_date, merchant, txn_amount) => ({ import_id, txn_date, merchant, txn_amount });
+  const lines = [
+    l('nov', '2026-11-02', 'סופר פארם', 96.5),            // November purchase: not in October
+    l('nov', '2026-10-20', 'מאיר ממן', 72),
+    l('oct', '2026-10-05', 'אספרסו קלאב', 3560),
+    l('oct', '2026-10-08', 'לוירון', 3571),               // installments: billed in both statements
+    l('nov', '2026-10-08', 'לוירון', 3571),
+    l('nov', '2026-10-18', 'מאיר ממן', 145),
+    l('nov', '2026-10-18', 'מאיר ממן', 145),              // two real purchases in one statement
+    l('oct', '2026-09-30', 'פז', 211.48),
+  ];
+  const out = purchasesOfMonth(imports, lines, '2026-10');
+  test('only purchases made in the month, from both statements, by date', () => {
+    expect(out.map((x) => x.txn_date)).toEqual(['2026-10-05', '2026-10-08', '2026-10-18', '2026-10-18', '2026-10-20']);
+  });
+  test('an installment purchase once, from the earlier statement', () => {
+    expect(out.filter((x) => x.merchant === 'לוירון').map((x) => x.import_id)).toEqual(['oct']);
   });
 });
