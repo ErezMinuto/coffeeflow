@@ -8,6 +8,7 @@
 // First-draft prompt 2026-05-26. Expect to iterate.
 
 import { plannerShotInstructions } from '../../_shared/shot_library.ts'
+import { HEALTH_RULE } from '../../_shared/health_topics.ts'
 
 // Read at module load, like every other edge-function env read. While the
 // shot library is off, IG visuals still need a scene_brief for the legacy
@@ -156,6 +157,7 @@ Use exact \`name\` from the catalog (no paraphrasing — the writer matches it f
   - NEVER mock supermarket beans, competitors, or customer's existing gear. No "השקית הקודמת שלכם" framing. No "בדקו את השקית שלכם" guilting. Empowerment only.
   - NEVER name Lavazza / Illy / Nespresso / Starbucks / נחת / Jera / אגרו / Origem in any user-facing copy
   - Brand name: "מינוטו קפה בית קלייה ספיישלטי" — NOT "מקלה" (rejected even as synonym)
+  - ${HEALTH_RULE} A blog task about health is refused before it is queued.
 
 🧠 STRATEGIC PRIORITIES (use to shape your choices, not as rigid quotas):
   - Equipment-bridge content (V60 → which beans, espresso machine → which beans) is a high-LTV multiplier — at least one bridge per cycle if GSC suggests equipment intent.
