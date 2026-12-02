@@ -15,12 +15,12 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { forbidden, hasRole } from "../_shared/role_caller.ts";
 import { callClaude, MODEL_CAMPAIGN, MODEL_CAMPAIGN_CHEAP } from "../seo-agent/claude.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.116.0";
+import { recordSentBatch, type SentRow } from "./sent_events.ts";
+import { dropBlocked, loadBlockedEmails } from "./contact_blocklist.ts";
 import { buildCampaignHtml, decodeDesign, DEFAULT_STYLE, isSpecialEdition, shortProductName, type EmailParams } from "./email_template.ts";
 import { generateSceneImage } from "./scene_image.ts";
 import { designBanner } from "./email_banner.ts";
 import { resolveCoffee } from "./resolve_products.ts";
-import { recordSentBatch, type SentRow } from "./sent_events.ts";
-import { blockOptIns, dropBlocked, loadBlockedEmails } from "./contact_blocklist.ts";
 
 // ── Config ──────────────────────────────────────────────────────────────────
 
@@ -2025,7 +2025,7 @@ async function handleSyncResendContacts(userId: string) {
   const resendEmails = new Set(allContacts.map((c: any) => (c.email || "").toLowerCase().trim()));
 
   // 1. Bulk upsert all Resend contacts into Supabase in one call
-  const syncRows = allContacts
+  const rows = allContacts
     .map((c: any) => {
       const email = (c.email || "").toLowerCase().trim();
       if (!email) return null;
@@ -2037,15 +2037,7 @@ async function handleSyncResendContacts(userId: string) {
         source:   "resend",
       };
     })
-    .filter((r): r is NonNullable<typeof r> => r !== null);
-
-  // Resend still shows an address as subscribed after it complained or
-  // bounced permanently (resend-webhook opts it out only here), so taking
-  // Resend's word would put it back on the list. Keep those opted out.
-  // Fail closed: without the list, a sync would re-opt-in them.
-  const blocked = await loadBlockedEmails(supabase);
-  if (!blocked) return err(500, "Could not load the bounce/complaint block list; nothing was synced");
-  const { rows, keptOut } = blockOptIns(syncRows, blocked);
+    .filter(Boolean);
 
   let synced = 0;
   let firstUpsertErr: string | null = null;
@@ -2113,8 +2105,8 @@ async function handleSyncResendContacts(userId: string) {
     if (!delErr && count) deleted += count;
   }
 
-  console.log(`Sync done: synced=${synced}, unsubscribed=${unsubscribed}, kept_opted_out=${keptOut}, deleted=${deleted}, resend_total=${allContacts.length}`);
-  return ok({ ok: true, synced, unsubscribed, keptOptedOut: keptOut, deleted, total: allContacts.length, upsertError: firstUpsertErr });
+  console.log(`Sync done: synced=${synced}, unsubscribed=${unsubscribed}, deleted=${deleted}, resend_total=${allContacts.length}`);
+  return ok({ ok: true, synced, unsubscribed, deleted, total: allContacts.length, upsertError: firstUpsertErr });
 }
 
 // ── Push Contacts to Resend ──────────────────────────────────────────────────

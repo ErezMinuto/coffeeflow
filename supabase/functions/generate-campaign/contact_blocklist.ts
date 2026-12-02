@@ -1,16 +1,15 @@
 // Addresses that must never receive a campaign again, whatever opted_in says.
 //
 // resend-webhook sets marketing_contacts.opted_in = false on a spam complaint or
-// a permanent bounce, but only in our table. "Sync contacts from Resend" then
-// upserts opted_in = !unsubscribed from Resend, which still shows those
-// addresses as subscribed, so a sync quietly put them back on the list. Other
-// writers (push to Resend, the newsletter form) can do the same.
+// a permanent bounce, but only in our table. Other writers can set it back to
+// true (a contact import, a form sign-up, a sync from Resend, which still shows
+// those addresses as subscribed). The evidence that matters is the event
+// itself, which stays in campaign_events, so the send reads it from there and
+// drops these addresses from every audience path (dropBlocked). It refuses to
+// send if the list cannot be read.
 //
-// The evidence that matters is the event itself, which stays in
-// campaign_events. So both the sync and the send read it from there:
-//   - the sync keeps these addresses opted out (blockOptIns);
-//   - the send drops them from every audience path (dropBlocked), and refuses
-//     to send if the list cannot be read.
+// The sync's own rule (never flip opted_in from false back to true) is in
+// contact_sync.ts (PR #609); this is the guard at send time.
 
 export type BlockEvent = { event_type: string; recipient_email: string | null; event_data: unknown };
 
@@ -45,18 +44,6 @@ export async function loadBlockedEmails(supabase: any): Promise<Set<string> | nu
     }
     if (rows.length < 1000) return out;
   }
-}
-
-// Sync: a blocked address stays opted out even if Resend says subscribed.
-export function blockOptIns<T extends { email: string; opted_in: boolean }>(
-  rows: T[], blocked: Set<string>,
-): { rows: T[]; keptOut: number } {
-  let keptOut = 0;
-  const out = rows.map(r => {
-    if (r.opted_in && blocked.has(normEmail(r.email))) { keptOut++; return { ...r, opted_in: false }; }
-    return r;
-  });
-  return { rows: out, keptOut };
 }
 
 // Send: drop blocked addresses from the audience.

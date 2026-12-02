@@ -1,7 +1,7 @@
 // deno test supabase/functions/generate-campaign/contact_blocklist_test.ts
 
 import { assertEquals } from "https://deno.land/std@0.168.0/testing/asserts.ts";
-import { blockOptIns, dropBlocked, isBlockingEvent, loadBlockedEmails } from "./contact_blocklist.ts";
+import { dropBlocked, isBlockingEvent, loadBlockedEmails } from "./contact_blocklist.ts";
 
 Deno.test("complaints and permanent bounces block; transient bounces and other events don't", () => {
   const ev = (event_type: string, bounce_type?: string) =>
@@ -45,18 +45,6 @@ Deno.test("loads blocked addresses across pages, normalised", async () => {
 
 Deno.test("a failed read returns null, not an empty list", async () => {
   assertEquals(await loadBlockedEmails(fakeDb([], true)), null);
-});
-
-Deno.test("sync keeps blocked addresses opted out even when Resend says subscribed", () => {
-  const blocked = new Set(["hard@x.com"]);
-  const { rows, keptOut } = blockOptIns([
-    { email: "Hard@x.com", opted_in: true, source: "resend" },
-    { email: "ok@x.com", opted_in: true, source: "resend" },
-    { email: "gone@x.com", opted_in: false, source: "resend" },
-  ], blocked);
-  assertEquals(rows.map(r => [r.email, r.opted_in]), [["Hard@x.com", false], ["ok@x.com", true], ["gone@x.com", false]]);
-  assertEquals(keptOut, 1);
-  assertEquals(rows[0].source, "resend");
 });
 
 Deno.test("send drops blocked recipients", () => {
