@@ -46,12 +46,12 @@ const { data: latest } = await supabase
   .from('google_pmax_search_insights').select('period_end')
   .eq('source', 'category').eq('campaign_id', '22703385065')
   .order('period_end', { ascending: false }).limit(1).maybeSingle()
-const { data: cats } = await supabase
+const { data: cats } = latest ? await supabase
   .from('google_pmax_search_insights')
   .select('category_label, impressions, clicks, conversions, conversion_value')
   .eq('source', 'category').eq('campaign_id', '22703385065')
-  .eq('period_end', latest?.period_end)
-  .order('conversions', { ascending: false })
+  .eq('period_end', latest.period_end)
+  .order('conversions', { ascending: false }) : { data: [] }
 ```
 
 For the brand-leak question (PMax spending on queries the Brand Search campaign covers), compare
