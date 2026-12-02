@@ -19,6 +19,7 @@ import { buildCampaignHtml, decodeDesign, DEFAULT_STYLE, isSpecialEdition, short
 import { generateSceneImage } from "./scene_image.ts";
 import { designBanner } from "./email_banner.ts";
 import { resolveCoffee } from "./resolve_products.ts";
+import { recordSentBatch, type SentRow } from "./sent_events.ts";
 
 // ── Config ──────────────────────────────────────────────────────────────────
 
@@ -1704,7 +1705,6 @@ async function handleSendCampaign(p: SendCampaignPayload) {
   const MAX_RETRIES = 3;
   let sent = 0;
   let errors: string[] = [];
-  const sentEvents: Array<Record<string, unknown>> = [];
 
   // Israeli Communications Law §30א requires commercial emails to be clearly
   // identified as advertising. Append " | פרסומת" to every sent subject line.
@@ -1781,11 +1781,12 @@ async function handleSendCampaign(p: SendCampaignPayload) {
         const resBody = await res.json();
         // Batch API returns { data: [{ id: "..." }, ...] } preserving order.
         const ids: Array<{ id?: string }> = Array.isArray(resBody?.data) ? resBody.data : [];
+        const batchEvents: SentRow[] = [];
         for (let j = 0; j < chunk.length; j++) {
           const id = ids[j]?.id;
           if (id) {
             sent++;
-            sentEvents.push({
+            batchEvents.push({
               user_id:         p.userId,
               campaign_id:     p.campaignId,
               resend_email_id: id,
@@ -1795,6 +1796,18 @@ async function handleSendCampaign(p: SendCampaignPayload) {
           } else {
             errors.push(`${chunk[j].email}: missing id in batch response`);
           }
+        }
+        // Written now, not after the last batch: resend-webhook links each
+        // delivered/opened event to its campaign through this row, and Resend
+        // reports within seconds. Also lets `resume` skip a half-finished
+        // send's recipients if this invocation is killed mid-way.
+        // Its own try: these emails are already sent, so a recording failure
+        // must not fall into the catch below and be reported as send errors.
+        try {
+          const rec = await recordSentBatch(supabase, batchEvents);
+          if (rec.error) console.error("sent event record error:", rec.error);
+        } catch (e: any) {
+          console.error("sent event record threw -", e?.message);
         }
       } else {
         // Batch as a whole failed — record the error for every recipient in
@@ -1817,19 +1830,6 @@ async function handleSendCampaign(p: SendCampaignPayload) {
 
     if (i + BATCH_SIZE < recipients.length) {
       await new Promise(resolve => setTimeout(resolve, BATCH_DELAY_MS));
-    }
-  }
-
-  // Bulk-insert every sent event in one round trip. 3k rows fits fine in a
-  // single insert and avoids 3k individual PostgREST calls that used to run
-  // inline in the old per-email loop.
-  if (sentEvents.length > 0) {
-    // Chunk the insert too — Postgres tolerates huge inserts but PostgREST
-    // limits payload size at ~4MB; 1k rows per chunk is safe.
-    for (let i = 0; i < sentEvents.length; i += 1000) {
-      const chunk = sentEvents.slice(i, i + 1000);
-      const { error: insertErr } = await supabase.from("campaign_events").insert(chunk);
-      if (insertErr) console.error("sent event bulk insert error:", insertErr.message);
     }
   }
 
