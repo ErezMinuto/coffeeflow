@@ -24,6 +24,11 @@ import {
 import { checkBlogProducts } from "../_shared/blog_products.ts";
 import { fetchMinutoCoffeeCatalog } from "../seo-agent/services/cmsApi.ts";
 import { delegateToAgent } from "./delegate.ts";
+import {
+  aggregateGoogleCampaigns, summarizeSearchImpressionShare, summarizeKeywords,
+  formatSearchISBlock, formatKeywordBlock,
+  type GoogleRow, type CampaignBudget, type KeywordDailyRow,
+} from "./google_signals.ts";
 
 const ANTHROPIC_KEY = Deno.env.get("ANTHROPIC_API_KEY") ?? "";
 const SUPA_URL      = Deno.env.get("SUPABASE_URL") ?? "";
@@ -1672,61 +1677,7 @@ async function runMarketResearch(supabase: ReturnType<typeof createClient>): Pro
 
 // ── Data fetching ─────────────────────────────────────────────────────────────
 
-interface GoogleRow {
-  campaign_id: string; name: string; status: string;
-  date: string; impressions: number; clicks: number; cost: number;
-  ctr: number; cpc: number;
-  conversions: number;                     // LEGACY: prefers all_conversions — counts Secondary actions
-  conversion_value: number;
-  primary_conversions?: number | null;     // metrics.conversions — the CPA denominator
-  primary_conversion_value?: number | null;
-  roas: number;
-}
-
-function aggregateGoogleCampaigns(rows: GoogleRow[]) {
-  const map = new Map<string, {
-    name: string; status: string;
-    cost: number; clicks: number; impressions: number;
-    conversions: number; convValue: number;
-    primaryConv: number; primaryVal: number;
-  }>();
-  for (const r of rows) {
-    const e = map.get(r.campaign_id);
-    if (e) {
-      e.cost        += r.cost;
-      e.clicks      += r.clicks;
-      e.impressions += r.impressions;
-      e.conversions += r.conversions;
-      e.convValue   += r.conversion_value;
-      e.primaryConv += Number(r.primary_conversions ?? 0);
-      e.primaryVal  += Number(r.primary_conversion_value ?? 0);
-    } else {
-      map.set(r.campaign_id, {
-        name: r.name, status: r.status,
-        cost: r.cost, clicks: r.clicks, impressions: r.impressions,
-        conversions: r.conversions, convValue: r.conversion_value,
-        primaryConv: Number(r.primary_conversions ?? 0),
-        primaryVal:  Number(r.primary_conversion_value ?? 0),
-      });
-    }
-  }
-  return Array.from(map.entries()).map(([id, v]) => ({
-    id, name: v.name, status: v.status,
-    cost:        Math.round(v.cost * 100) / 100,
-    clicks:      v.clicks,
-    impressions: v.impressions,
-    // LEGACY figure, kept visible but clearly labelled. google-sync prefers
-    // all_conversions, which counts Secondary actions — page views, add-to-cart,
-    // phone clicks. Measured over 30 days it read 451 where the real number was
-    // 18, so a CPA of ₪3.5 was actually ₪87.
-    all_conversions_inflated: Math.round(v.conversions * 10) / 10,
-    // PRIMARY conversions — the same metric the ad-level and keyword-level
-    // syncs already use, so the account finally answers consistently.
-    conversions: Math.round(v.primaryConv * 10) / 10,
-    roas:        v.cost > 0 ? Math.round((v.primaryVal / v.cost) * 100) / 100 : 0,
-    cpa:         v.primaryConv > 0 ? Math.round((v.cost / v.primaryConv) * 100) / 100 : null,
-  }));
-}
+// GoogleRow + aggregateGoogleCampaigns live in ./google_signals.ts (pure, tested).
 
 async function fetchGoogleData(
   supabase: ReturnType<typeof createClient>,
@@ -1736,7 +1687,7 @@ async function fetchGoogleData(
   const fourWksAgo = subtractDays(weekStart, 28);
   const { data, error } = await supabase
     .from("google_campaigns")
-    .select("campaign_id,name,status,date,impressions,clicks,cost,ctr,cpc,conversions,conversion_value,roas,primary_conversions,primary_conversion_value")
+    .select("campaign_id,name,status,date,impressions,clicks,cost,ctr,cpc,conversions,conversion_value,roas,primary_conversions,primary_conversion_value,search_impression_share,search_budget_lost_impression_share,search_rank_lost_impression_share,search_top_impression_share")
     .gte("date", fourWksAgo)
     .lte("date", weekEnd)
     .order("date", { ascending: false });
@@ -1757,6 +1708,65 @@ async function fetchGoogleData(
     weekStart,
     weekEnd,
   };
+}
+
+// ── Google Search signals (last 28d) ─────────────────────────────────────────
+// Impression share lost to budget / rank per Search campaign, and a compact
+// keyword summary (top spenders, spend with 0 conversions). All from tables
+// google-sync already fills. READ-ONLY: feeds recommendations, changes nothing.
+// Never throws — a failure becomes a note in the block, so the plan still runs.
+const GOOGLE_SIGNALS_DAYS = 28;
+
+async function fetchGoogleSearchSignals(
+  supabase: ReturnType<typeof createClient>,
+  weekEnd: string,
+) {
+  // weekEnd can lie in the future; the window ends at today at the latest.
+  const today = new Date().toISOString().slice(0, 10);
+  const end = weekEnd < today ? weekEnd : today;
+  const start = subtractDays(end, GOOGLE_SIGNALS_DAYS - 1);
+  try {
+    const [campRes, setRes, kwRes] = await Promise.all([
+      supabase.from("google_campaigns")
+        .select("campaign_id,name,status,date,cost,primary_conversions,primary_conversion_value,search_impression_share,search_budget_lost_impression_share,search_rank_lost_impression_share,search_top_impression_share")
+        .gte("date", start).lte("date", end).limit(5000),
+      supabase.from("google_campaign_settings")
+        .select("campaign_id,name,status,advertising_channel_type,daily_budget_micros")
+        .limit(500),
+      supabase.from("google_keywords_daily")
+        .select("campaign_id,keyword_text,match_type,impressions,clicks,cost_micros,conversions,conversion_value")
+        .gte("date", start).lte("date", end).gt("cost_micros", 0).limit(5000),
+    ]);
+    if (campRes.error) throw new Error(`google_campaigns: ${campRes.error.message}`);
+    const budgets = new Map<string, CampaignBudget>();
+    const names = new Map<string, string>();
+    for (const s of (setRes.data ?? []) as any[]) {
+      const micros = Number(s.daily_budget_micros);
+      budgets.set(String(s.campaign_id), {
+        daily_budget_ils: Number.isFinite(micros) && micros > 0 ? micros / 1_000_000 : null,
+        status: s.status ?? null,
+        channel: s.advertising_channel_type ?? null,
+      });
+      if (s.name) names.set(String(s.campaign_id), s.name);
+    }
+    const campRows = (campRes.data ?? []) as GoogleRow[];
+    for (const r of campRows) if (r.name && !names.has(r.campaign_id)) names.set(r.campaign_id, r.name);
+    const searchIS = summarizeSearchImpressionShare(campRows, budgets);
+    const keywords = kwRes.error ? [] : summarizeKeywords((kwRes.data ?? []) as KeywordDailyRow[], names);
+    return {
+      window: { start, end, days: GOOGLE_SIGNALS_DAYS },
+      searchIS,
+      keywords,
+      isBlock: formatSearchISBlock(searchIS, GOOGLE_SIGNALS_DAYS),
+      kwBlock: kwRes.error
+        ? `  (keyword data unavailable: ${kwRes.error.message})`
+        : formatKeywordBlock(keywords),
+    };
+  } catch (e: any) {
+    console.error("[google_signals]", e?.message);
+    const note = `  (unavailable: ${e?.message ?? "error"})`;
+    return { window: { start, end, days: GOOGLE_SIGNALS_DAYS }, searchIS: [], keywords: [], isBlock: note, kwBlock: note };
+  }
 }
 
 // ── Meta Ads Data Helper ──────────────────────────────────────────────────────
@@ -2534,7 +2544,7 @@ ${capped.map((q, i) =>
 
       // Every feed below already exists in this function — nothing is invented.
       const hist90Start = subtractDays(weekStart, 90);
-      const [metaData, googleOrganic, wooSalesBlock, productsRes, learningsRes, gAdsRes, attribOrdersRes, metaHistRes] = await Promise.all([
+      const [metaData, googleCampaigns, wooSalesBlock, productsRes, learningsRes, gAdsRes, attribOrdersRes, metaHistRes, googleSignals] = await Promise.all([
         fetchMetaAdData(supabase, weekStart, weekEndU),
         fetchGoogleData(supabase, weekStart, weekEndU),
         fetchWooSales(supabase, weekStart, weekEndU),
@@ -2543,6 +2553,7 @@ ${capped.map((q, i) =>
         supabase.from("google_ads").select("campaign_name, ad_group_name, status, impressions, clicks, conversions").limit(50),
         supabase.from("woo_orders").select("order_date, total, utm_source, utm_medium, utm_campaign").gte("order_date", hist90Start).limit(2000),
         supabase.from("meta_ad_campaigns").select("name, date, spend, conversions, purchases").gte("date", hist90Start).limit(3000),
+        fetchGoogleSearchSignals(supabase, weekEndU),
       ]);
 
       // ── Historical attributed performance (last 90d) — meaningful now that
@@ -2581,11 +2592,23 @@ ${capped.map((q, i) =>
         `Totals: spend ₪${metaBlock.metaTotalSpend ?? 0} | clicks ${metaBlock.metaTotalClicks ?? 0} | conversions ${metaBlock.metaTotalConversions ?? 0} | CPA ${metaBlock.metaOverallCpa != null ? "₪" + metaBlock.metaOverallCpa : "n/a"}`,
         `Campaigns:\n${metaBlock.metaCampaignBlock || "  (none reporting)"}`,
         ``,
-        `## PAID — Google Ads (recent, recommendation-only)`,
+        // This block used to be labelled "ORGANIC — Google Search Console", but
+        // fetchGoogleData reads google_campaigns: it is PAID Google Ads data.
+        `## PAID — Google Ads campaigns (recommendation-only; currentAgg = rolling 7d to ${googleCampaigns.weekEnd}, prevAgg = the 4 weeks before; conversions/roas/cpa = PRIMARY conversions; *_is_pct = cost-weighted search impression share, null for non-Search)`,
+        cap(JSON.stringify({ currentAgg: googleCampaigns.currentAgg, prevAgg: googleCampaigns.prevAgg }), 3000),
+        ``,
+        `## PAID — Google Search impression share per Search campaign (${googleSignals.window.start} → ${googleSignals.window.end})`,
+        `  Lost to BUDGET = ads not shown because the daily budget ran out. Lost to RANK = ads not shown because of bid / ad quality. Daily budget is the CURRENT one, so "days spend>=95% of budget" is approximate if it changed in the window.`,
+        googleSignals.isBlock,
+        ``,
+        `## PAID — Google keywords (${googleSignals.window.start} → ${googleSignals.window.end}, PRIMARY conversions, ad groups summed)`,
+        googleSignals.kwBlock,
+        ``,
+        `## PAID — Google Ads ads (ad level)`,
         cap(JSON.stringify(gAdsRes.data ?? []), 3000),
         ``,
-        `## ORGANIC — Google Search Console (week)`,
-        cap(JSON.stringify(googleOrganic ?? {}), 3000),
+        `## ORGANIC — Google Search Console`,
+        `  Not loaded into this plan. Treat organic search performance as UNKNOWN unless PRIOR LEARNINGS cover it.`,
         ``,
         `## SALES — WooCommerce`,
         cap(String(wooSalesBlock ?? ""), 3000),
@@ -2623,6 +2646,11 @@ You are Minuto's UNIFIED marketing planner. You reason across ORGANIC (SEO / con
 2. For each theme, join its evidence across organic + paid + sales/margin.
 3. Recommend a channel lean (organic / paid / both). For paid, suggest a daily budget in ILS that respects the caps: ≤ ₪100/day per campaign, account ~₪3,500/month.
 4. Meta is ACTIONABLE (can be drafted PAUSED later). Google Ads is RECOMMENDATION-ONLY — never propose to auto-create Google campaigns.
+5. GOOGLE SEARCH — budget vs rank, and keyword waste. Fill "google_ads" in the output from the impression-share and keyword blocks:
+   - A Search campaign losing a meaningful share of impressions to BUDGET (many budget-limited days, or avg lost to budget around 20% or more) while its ROAS is at or above the account's Google average is a candidate to RAISE its daily budget. Say by how much, within the caps, and cite budget-limited days, avg/max lost to budget and ROAS.
+   - Where impressions are lost mainly to RANK, more budget does not help: recommend bid / ad relevance / landing page work instead.
+   - Keywords with spend and 0 conversions: name them with spend and clicks, and suggest pausing, adding a negative, or tightening match type. Weigh small spend or few clicks as low confidence, not proof.
+   - These are recommendations for the owner. You change nothing: no budget, bid, keyword or campaign is edited by this plan.
 
 # BRAND / COMPLIANCE
 - Promote only roasted specialty beans. Never name competitors, and never mention competitors' or supermarket/commercial coffee's disadvantages, named or not: only our advantages. Minuto roasts weekly, never claim daily roasting. Any Hebrew copy: gender-inclusive, no em-dashes, premium positioning, no discounts.
@@ -2639,6 +2667,10 @@ You are Minuto's UNIFIED marketing planner. You reason across ORGANIC (SEO / con
     "confidence": "high|medium|low",
     "unknowns": ["string"]
   }],
+  "google_ads": {
+    "budget": [{ "campaign": "name [id]", "evidence": "budget-limited days, avg/max lost to budget, lost to rank, ROAS, current daily budget", "recommendation": "string", "suggested_daily_budget_ils": 0, "confidence": "high|medium|low" }],
+    "keywords": [{ "campaign": "name [id]", "keyword": "text (MATCH_TYPE)", "evidence": "spend, clicks, conversions in the window", "recommendation": "pause|add negative|tighten match|keep and watch — with a short reason", "confidence": "high|medium|low" }]
+  },
   "global_unknowns": ["data we lack that would change the plan"],
   "new_learnings": [{
     "insight": "a durable, reusable RULE confirmed by attributed data (e.g. 'google/cpc converts beans at CPA around X — scale it')",
@@ -2706,6 +2738,13 @@ ${dataSection}`;
         }
       } catch (e) { _lErr = (e as any)?.message ?? "exception"; }
 
+      // The computed Google signals travel with the plan, so the dashboard can
+      // show the real numbers next to the model's recommendations.
+      plan.google_signals = {
+        window: googleSignals.window,
+        search_impression_share: googleSignals.searchIS,
+        keywords: googleSignals.keywords,
+      };
       await upsertReport(supabase, "unified_plan", weekStart, { status: "done", report: plan, error_msg: null });
       return new Response(JSON.stringify({ ok: true, week_start: weekStart, plan, _learnings: { written: _lWritten, err: _lErr } }),
         { headers: { ...CORS, "Content-Type": "application/json" } });

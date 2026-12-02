@@ -24,7 +24,25 @@ interface Theme {
   confidence: 'high' | 'medium' | 'low'
   unknowns: string[]
 }
-interface Plan { summary: string; themes: Theme[]; global_unknowns: string[] }
+type Confidence = Theme['confidence']
+interface GoogleBudgetRec {
+  campaign: string; evidence: string; recommendation: string
+  suggested_daily_budget_ils?: number; confidence: Confidence
+}
+interface GoogleKeywordRec {
+  campaign: string; keyword: string; evidence: string; recommendation: string; confidence: Confidence
+}
+// Computed server-side from synced data (not written by the model).
+interface SearchIS {
+  campaign_id: string; name: string; days: number; cost: number; roas: number
+  avg_budget_lost_is_pct: number | null; avg_rank_lost_is_pct: number | null
+  budget_limited_days: number; daily_budget_ils: number | null
+}
+interface Plan {
+  summary: string; themes: Theme[]; global_unknowns: string[]
+  google_ads?: { budget?: GoogleBudgetRec[]; keywords?: GoogleKeywordRec[] }
+  google_signals?: { window: { start: string; end: string; days: number }; search_impression_share: SearchIS[] }
+}
 
 interface Spend {
   currency: string
@@ -137,6 +155,74 @@ function ThemeCard({ t, onDraft }: { t: Theme; onDraft: (t: Theme) => void }) {
         </div>
       )}
     </article>
+  )
+}
+
+// ── Google Ads — recommendation-only. Nothing here changes a budget or keyword.
+function GoogleAdsCard({ plan }: { plan: Plan }) {
+  const budget = plan.google_ads?.budget ?? []
+  const keywords = plan.google_ads?.keywords ?? []
+  const signals = plan.google_signals
+  const starved = (signals?.search_impression_share ?? []).filter(s => s.budget_limited_days > 0)
+  if (!budget.length && !keywords.length && !starved.length) return null
+  return (
+    <section aria-labelledby="google-ads" className="card-flush p-5">
+      <div className="flex flex-col gap-1 lg:flex-row lg:items-baseline lg:justify-between mb-3">
+        <h3 id="google-ads" className="text-base font-semibold text-surface-900">Google Ads: תקציב ומילות מפתח</h3>
+        <span className="text-[12.5px] text-surface-500">המלצה בלבד, שום דבר לא משתנה אוטומטית</span>
+      </div>
+
+      {starved.length > 0 && signals && (
+        <dl className="rounded-lg bg-surface-50 border border-surface-200 px-3.5 py-1 mb-4">
+          {starved.map(s => (
+            <div key={s.campaign_id} className="py-2 [&+&]:border-t [&+&]:border-surface-200">
+              <dt className="text-[13px] font-medium text-surface-900">{s.name}</dt>
+              <dd className="text-[13px] text-surface-700 num">
+                {s.budget_limited_days} מתוך {s.days} ימים מוגבלי תקציב
+                {' · '}אובדן חשיפות לתקציב {s.avg_budget_lost_is_pct ?? '—'}%
+                {' · '}לדירוג {s.avg_rank_lost_is_pct ?? '—'}%
+                {' · '}ROAS {s.roas}
+                {s.daily_budget_ils != null && <> · תקציב יומי {formatCurrency(s.daily_budget_ils)}</>}
+              </dd>
+            </div>
+          ))}
+          <p className="text-[12px] text-surface-500 py-1.5 border-t border-surface-200 num">
+            {signals.window.start} עד {signals.window.end}
+          </p>
+        </dl>
+      )}
+
+      {budget.length > 0 && (
+        <ul className="space-y-3 mb-4">
+          {budget.map((b, i) => (
+            <li key={i} className="text-sm">
+              <p className="text-surface-900 flex items-center gap-2">
+                <Dot tone={CONFIDENCE[b.confidence] ?? 'neutral'} />
+                <span className="font-medium">{b.campaign}</span>
+              </p>
+              <p className="text-surface-900 leading-relaxed mt-0.5">{b.recommendation}</p>
+              <p className="text-[13px] text-surface-500 num mt-0.5">{b.evidence}</p>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {keywords.length > 0 && (
+        <div className="pt-3 border-t border-surface-200">
+          <p className="text-[13px] font-medium text-surface-700 mb-2">מילות מפתח עם הוצאה וללא המרות</p>
+          <ul className="space-y-2">
+            {keywords.map((k, i) => (
+              <li key={i} className="text-[13px]">
+                <span className="font-medium text-surface-900">{k.keyword}</span>
+                <span className="text-surface-500"> · {k.campaign}</span>
+                <p className="text-surface-700">{k.recommendation}</p>
+                <p className="text-surface-500 num">{k.evidence}</p>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
   )
 }
 
@@ -267,6 +353,8 @@ function PlanTab() {
           )}
 
           {plan.themes?.map((t, i) => <ThemeCard key={i} t={t} onDraft={setDrafting} />)}
+
+          <GoogleAdsCard plan={plan} />
 
           {plan.global_unknowns?.length > 0 && (
             <section aria-labelledby="global-unknowns" className="card-flush p-5">
