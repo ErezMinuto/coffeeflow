@@ -1,7 +1,7 @@
 import { assert, assertEquals } from 'https://deno.land/std@0.168.0/testing/asserts.ts'
 import {
   lifestyleShotConflict,
-  ENABLED_SHOTS, PHOTO_EXCLUDE, SHOTS, applyPlannedShot, bagScenePrompt, shotProducts, normalizeProductNames, classifyIgImage, nextImageKind, weeklyMixInstructions, mixRefusal, withIgDestination, isBagSceneOf, normalizeShotChoice, packshotFor, plannerShotInstructions,
+  ENABLED_SHOTS, PHOTO_EXCLUDE, SHOTS, applyPlannedShot, bagScenePrompt, shotProducts, normalizeProductNames, classifyIgImage, nextImageKind, weeklyMixInstructions, mixRefusal, withIgDestination, isBagSceneOf, normalizeShotChoice, packshotFor, plannerShotInstructions, packKindFor, packLabelCheckPrompt, packshotCoffeeList, productsWithoutPackshot, bagSceneRules,
   plannerShotMenu, referenceSubject, resolveMoment, shotChecklist, shotUsesRealPhoto, shotEditBrief, shotFolders, shotGeneratePrompt, shotRouterPrompt, shotSceneSummary,
 } from './shot_library.ts'
 
@@ -21,7 +21,13 @@ const CATALOG: Array<[string, string]> = [
   ['פולי קפה ספשלטי טרי 100% ערביקה קולומביה  - Minuto Velvet Star', 'coffee_bags/STAR_VELVET.png'],
   ['פולי קפה ספשלטי קפה מינוטו נטול קפאין - Minuto Decaffeinato', 'coffee_bags/DECAFF.png'],
   ['פולי קפה טרי ספשלטי קפה מינוטו אריסטו  - Minuto Specialty Coffee', 'coffee_bags/ARISTO.png'],
+  // Special editions in a jar (2026-12-02).
+  ['פולי קפה בקלייה בהירה Sweet Leona | Colombia Luz Helena Specialty Coffee', 'coffee_bags/SWEET_LEONA.png'],
+  ['פולי קפה ספשלטי מינוטו Aji Bourbon Anaerobic - Roastery Brisas', 'coffee_bags/AJI_BOURBON.jpg'],
 ]
+const LEONA = CATALOG[14][0]
+const AJI = CATALOG[15][0]
+const GUJI = CATALOG[10][0]
 
 Deno.test('every catalog product maps to its own packshot', () => {
   for (const [name, file] of CATALOG) assertEquals(packshotFor(name), file, name)
@@ -299,4 +305,66 @@ Deno.test('lifestyleShotConflict: a bar/roastery shot with a LIFESTYLE: brief is
   assertEquals(lifestyleShotConflict({ shot_type: 'bar_moment', scene_brief: 'Bar moment: a cup in hand.' }), false)
   assertEquals(lifestyleShotConflict({ shot_type: 'finished_drink', scene_brief: 'LIFESTYLE: a picnic' }), false)
   assertEquals(lifestyleShotConflict(null), false)
+})
+
+
+// ── Jars + missing packshots (2026-12-02) ────────────────────────────────────
+
+Deno.test('special editions are jars, everything else stays a bag', () => {
+  assertEquals(packKindFor(LEONA), 'jar')
+  assertEquals(packKindFor(AJI), 'jar')
+  assertEquals(packKindFor(GUJI), 'bag')
+  assertEquals(packKindFor('Toddy cold brew system'), 'bag')
+})
+
+Deno.test('productsWithoutPackshot names exactly the coffees with no studio photo', () => {
+  assertEquals(productsWithoutPackshot({ product_name: GUJI }), [])
+  assertEquals(productsWithoutPackshot({ product_name: LEONA }), [])
+  assertEquals(productsWithoutPackshot({ product_name: 'Ethiopia Sidamo' }), ['Ethiopia Sidamo'])
+  assertEquals(productsWithoutPackshot({ product_name: GUJI, product_names: [GUJI, 'Ethiopia Sidamo'] }), ['Ethiopia Sidamo'])
+  assertEquals(productsWithoutPackshot({}), [])
+})
+
+Deno.test('a jar shot never asks for a bag, a stag logo or the MINUTO wordmark', () => {
+  const shot = SHOTS.bag_hero
+  const slots = { product_name: LEONA, moment: 'the bag on a picnic in nature' }
+  const prompt = bagScenePrompt(shot, slots, '9:16')
+  assert(prompt.includes(`coffee jar from the reference image`), prompt)
+  assert(!/\bbag\b/.test(prompt.replace('No other bags, jars', '').replace('never shown as a bag', '')), prompt)
+  assert(!prompt.includes('stag logo') && !prompt.includes('MINUTO Café Roastery'), prompt)
+  assert(prompt.includes('lid closed'), prompt)
+  for (const q of shotChecklist(shot, slots)) assert(!/\bbag\b/.test(q), q)
+  assert(shotEditBrief(shot, slots).startsWith('The Minuto coffee jar, the jar on a picnic in nature.'))
+  assert(shotSceneSummary(shot, slots).includes('coffee jar, the jar on a picnic'))
+})
+
+Deno.test('a bag + jar shot keeps the bag rules for the bag and jar rules for the jar', () => {
+  const slots = { product_name: GUJI, product_names: [GUJI, LEONA], moment: 'the bag on the counter' }
+  const prompt = bagScenePrompt(SHOTS.bag_hero, slots, '4:5')
+  assert(prompt.includes('coffee bags and jars from the reference images'), prompt)
+  assert(prompt.includes('Each bag keeps its exact proportions, stag logo'), prompt)
+  assert(prompt.includes('each jar keeps its exact shape'), prompt)
+  const check = packLabelCheckPrompt([GUJI, LEONA])!
+  assert(check.includes('(bag)') && check.includes('(jar)') && check.includes('"MINUTO"'), check)
+})
+
+Deno.test('bag-only shots keep the exact old wording (prompt, rules, label check)', () => {
+  const slots = { product_name: GUJI, moment: 'the bag on the counter' }
+  assertEquals(packLabelCheckPrompt([GUJI]), null)
+  assertEquals(bagSceneRules('square', 1, ['bag']), bagSceneRules('square', 1))
+  assertEquals(bagSceneRules('square', 2, ['bag', 'bag']), bagSceneRules('square', 2))
+  assert(bagScenePrompt(SHOTS.bag_hero, slots, '1:1').includes(`coffee bag from the reference image, sealed and standing upright`))
+  assertEquals(shotEditBrief(SHOTS.bag_hero, slots), 'The Minuto coffee bag, the bag on the counter. The bag and its printed label stay exactly as photographed. Warm, calm, natural light.')
+})
+
+Deno.test('a jar-only label check drops the bag wordmark rule', () => {
+  const check = packLabelCheckPrompt([LEONA])!
+  assert(!check.includes('"MINUTO"'), check)
+  assert(check.includes('a jar is shown as a bag'), check)
+})
+
+Deno.test('planners are told which coffees a bag shot can show, jars marked', () => {
+  const list = packshotCoffeeList()
+  assert(list.includes('Guji') && list.includes('Sweet Leona (jar)') && list.includes('Aji Bourbon (jar)'), list)
+  assert(plannerShotInstructions().includes(list))
 })

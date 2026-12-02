@@ -4,7 +4,7 @@ import { detectScene, identityFor, sectionNames } from './scene_rules.ts'
 import { bagReferenceFor, storagePublicUrl, type BagReference } from '../_shared/bag_references.ts'
 import { decode as decodeBase64, encode as encodeBase64 } from 'https://deno.land/std@0.168.0/encoding/base64.ts'
 import {
-  PHOTO_EXCLUDE, SHOTS, bagScenePrompt, shotProducts, isBagSceneOf, isShotType, packshotFor, referenceSubject, shotEditBrief,
+  PHOTO_EXCLUDE, SHOTS, bagScenePrompt, shotProducts, isBagSceneOf, isShotType, packKindFor, packLabelCheckPrompt, packshotFor, referenceSubject, shotEditBrief,
   shotFolders, shotGeneratePrompt, shotUsesRealPhoto,
   type ShotDef,
   type ShotSlots, type ShotType,
@@ -495,7 +495,8 @@ async function renderBagScene(
   if (!refRes.ok) { out.issues.push(`reference ${refRes.status}: ${ref}`); return out }
   const refPart = { inline_data: { mime_type: mimeOf(ref), data: encodeBase64(await refRes.arrayBuffer()) } }
   const name = (slots.product_name ?? '').trim()
-  const refParts = [{ text: `Reference image 1: the real Minuto "${name}" coffee bag. Reproduce THIS EXACT bag.` }, refPart]
+  const kind = packKindFor(name)
+  const refParts = [{ text: `Reference image 1: the real Minuto "${name}" coffee ${kind}. Reproduce THIS EXACT ${kind}.` }, refPart]
 
   const started = Date.now()
   while (out.attempts < BAG_SCENE_ATTEMPTS && Date.now() - started < BAG_SCENE_BUDGET_MS) {
@@ -508,7 +509,7 @@ async function renderBagScene(
       const mime = String(img.mimeType || img.mime_type)
       if (!matchesRatio(readImageSize(decodeBase64(img.data)), ratio)) { out.issues.push(`attempt ${out.attempts}: wrong aspect ratio`); continue }
       const verdict = parseBagLabelCheck((await geminiParts(BAG_CHECK_MODEL,
-        [...refParts, { text: 'Generated image to check:' }, { inline_data: { mime_type: mime, data: img.data } }, { text: bagLabelCheckPrompt([name]) }],
+        [...refParts, { text: 'Generated image to check:' }, { inline_data: { mime_type: mime, data: img.data } }, { text: packLabelCheckPrompt([name]) ?? bagLabelCheckPrompt([name]) }],
         { responseMimeType: 'application/json', temperature: 0 }, 45_000)).map(p => p.text || '').join(''))
       if (!verdict.pass) { out.issues.push(`attempt ${out.attempts}: ${verdict.issues.join('; ') || 'failed the label check'}`); continue }
       out.image = { b64: img.data, mime }
@@ -531,7 +532,7 @@ async function renderMultiBagScene(shot: ShotDef, slots: ShotSlots, ratio: strin
     const url = `${SUPABASE_URL}/storage/v1/object/public/marketing/upload_images/${pack}`
     const res = await fetch(url, { signal: AbortSignal.timeout(20_000) })
     if (!res.ok) { out.issues.push(`reference ${res.status}: ${url}`); return out }
-    refParts.push({ text: `Reference image ${i + 1}: the real Minuto "${name}" coffee bag. Reproduce THIS EXACT bag.` },
+    refParts.push({ text: `Reference image ${i + 1}: the real Minuto "${name}" coffee ${packKindFor(name)}. Reproduce THIS EXACT ${packKindFor(name)}.` },
       { inline_data: { mime_type: mimeOf(url), data: encodeBase64(await res.arrayBuffer()) } })
     refs.push(url)
   }
@@ -547,7 +548,7 @@ async function renderMultiBagScene(shot: ShotDef, slots: ShotSlots, ratio: strin
       const mime = String(img.mimeType || img.mime_type)
       if (!matchesRatio(readImageSize(decodeBase64(img.data)), ratio)) { out.issues.push(`attempt ${out.attempts}: wrong aspect ratio`); continue }
       const verdict = parseBagLabelCheck((await geminiParts(BAG_CHECK_MODEL,
-        [...refParts, { text: 'Generated image to check:' }, { inline_data: { mime_type: mime, data: img.data } }, { text: bagLabelCheckPrompt(names) }],
+        [...refParts, { text: 'Generated image to check:' }, { inline_data: { mime_type: mime, data: img.data } }, { text: packLabelCheckPrompt(names) ?? bagLabelCheckPrompt(names) }],
         { responseMimeType: 'application/json', temperature: 0 }, 45_000)).map(p => p.text || '').join(''))
       if (!verdict.pass) { out.issues.push(`attempt ${out.attempts}: ${verdict.issues.join('; ') || 'failed the label check'}`); continue }
       out.image = { b64: img.data, mime }

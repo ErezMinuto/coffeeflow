@@ -81,7 +81,7 @@ import { buildBrandIndex, screenHeroProduct } from '../seo-agent/services/brandG
 import type { SeoTaskRow, VisualGenerationBrief, NewSeoTask } from '../seo-agent/types.ts'
 import { noBagTail } from './no_bag_tail.ts'
 import {
-  REAL_PLACE_SHOTS, SHOTS, classifyIgImage, isLifestyleHint, isShotType, normalizeShotChoice, shotChecklist, shotProducts, shotRouterPrompt, type WeekMixCounts,
+  REAL_PLACE_SHOTS, SHOTS, classifyIgImage, isLifestyleHint, isShotType, normalizeShotChoice, packKindFor, productsWithoutPackshot, shotChecklist, shotProducts, shotRouterPrompt, type WeekMixCounts,
   type ShotDef, type ShotSlots,
 } from '../_shared/shot_library.ts'
 import { AD_PROMPT_VERSION, adUserMessage, isRealRejection, referenceCandidates, type OwnerVerdict, type RecentPost } from '../_shared/art_director.ts'
@@ -710,7 +710,7 @@ async function evaluateShot(imageUrl: string, shot: ShotDef, slots: ShotSlots, s
   const content: MessageContentBlock[] = [
     { type: 'image', source: { type: 'url', url: imageUrl } },
     ...(compareBag ? [{ type: 'image' as const, source: { type: 'url' as const, url: sourcePhoto! } }] : []),
-    { type: 'text', text: `${compareBag ? 'The SECOND image is the real bag; compare the label in the first image against it.\n\n' : ''}Questions:\n${questions.map((q, i) => `${i + 1}. ${q}`).join('\n')}` },
+    { type: 'text', text: `${compareBag ? `The SECOND image is the real ${packKindFor(slots.product_name)}; compare the label in the first image against it.\n\n` : ''}Questions:\n${questions.map((q, i) => `${i + 1}. ${q}`).join('\n')}` },
   ]
   const ask = () => callClaude({
     sourceFn: 'seo-worker-visual', model: MODEL_VISUAL_CRITIC, system: SHOT_QA_SYSTEM_PROMPT,
@@ -777,6 +777,16 @@ async function handleShot(
       await safeMarkFailed(supabase, task, `brand guard: ${verdict.why}`, true)
       return jsonResponse({ processed: 1, worker_id: workerId, task_id: task.id, ok: false, error: 'brand guard blocked product_name' })
     }
+  }
+
+  // A bag shot can only show a coffee with a studio photo (PACKSHOTS). Without
+  // one visual-test fails every attempt the same way, so stop now, for good,
+  // instead of retrying (2026-12-02: a Sweet Leona story failed 3 runs in a row).
+  const noPhoto = shot.needs_product ? productsWithoutPackshot(slots) : []
+  if (noPhoto.length) {
+    const msg = `no studio photo for ${noPhoto.map(n => `"${n}"`).join(', ')}: upload it to marketing/upload_images/coffee_bags/ and add it to PACKSHOTS in _shared/shot_library.ts`
+    await safeMarkFailed(supabase, task, msg, true)
+    return jsonResponse({ processed: 1, worker_id: workerId, task_id: task.id, ok: false, shot_type: shot.id, error: msg.slice(0, 400), permanent: true })
   }
 
   const budget = shotBudget()
