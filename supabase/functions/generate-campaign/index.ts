@@ -20,6 +20,7 @@ import { generateSceneImage } from "./scene_image.ts";
 import { designBanner } from "./email_banner.ts";
 import { resolveCoffee } from "./resolve_products.ts";
 import { recordSentBatch, type SentRow } from "./sent_events.ts";
+import { blockOptIns, dropBlocked, loadBlockedEmails } from "./contact_blocklist.ts";
 
 // ── Config ──────────────────────────────────────────────────────────────────
 
@@ -1659,6 +1660,19 @@ async function handleSendCampaign(p: SendCampaignPayload) {
     console.log(`Fetched ${recipients.length} opted-in contacts from DB`);
   }
 
+  // Never mail an address that complained or bounced permanently, whatever
+  // its opted_in says now (a Resend sync or another writer can flip it back).
+  // Fail closed: if the list can't be read, nothing is sent.
+  let blockedSkipped = 0;
+  if (!p.testEmail) {
+    const blocked = await loadBlockedEmails(supabase);
+    if (!blocked) return err(500, "Could not load the bounce/complaint block list; nothing was sent");
+    const d = dropBlocked(recipients, blocked);
+    recipients = d.recipients;
+    blockedSkipped = d.dropped;
+    if (blockedSkipped > 0) console.log(`Skipped ${blockedSkipped} recipient(s) who complained or bounced permanently`);
+  }
+
   // Resume mode — drop anyone we already emailed for this campaign so a
   // rate-limited / quota-capped prior run can be finished without double
   // mailing. Skip for test sends since those have a synthetic recipient.
@@ -1864,6 +1878,7 @@ async function handleSendCampaign(p: SendCampaignPayload) {
     errors:      errors.slice(0, 5),
     isTest:      !!p.testEmail,
     consentSkipped,
+    blockedSkipped,
   });
 }
 
@@ -2010,7 +2025,7 @@ async function handleSyncResendContacts(userId: string) {
   const resendEmails = new Set(allContacts.map((c: any) => (c.email || "").toLowerCase().trim()));
 
   // 1. Bulk upsert all Resend contacts into Supabase in one call
-  const rows = allContacts
+  const syncRows = allContacts
     .map((c: any) => {
       const email = (c.email || "").toLowerCase().trim();
       if (!email) return null;
@@ -2022,7 +2037,15 @@ async function handleSyncResendContacts(userId: string) {
         source:   "resend",
       };
     })
-    .filter(Boolean);
+    .filter((r): r is NonNullable<typeof r> => r !== null);
+
+  // Resend still shows an address as subscribed after it complained or
+  // bounced permanently (resend-webhook opts it out only here), so taking
+  // Resend's word would put it back on the list. Keep those opted out.
+  // Fail closed: without the list, a sync would re-opt-in them.
+  const blocked = await loadBlockedEmails(supabase);
+  if (!blocked) return err(500, "Could not load the bounce/complaint block list; nothing was synced");
+  const { rows, keptOut } = blockOptIns(syncRows, blocked);
 
   let synced = 0;
   let firstUpsertErr: string | null = null;
@@ -2090,8 +2113,8 @@ async function handleSyncResendContacts(userId: string) {
     if (!delErr && count) deleted += count;
   }
 
-  console.log(`Sync done: synced=${synced}, unsubscribed=${unsubscribed}, deleted=${deleted}, resend_total=${allContacts.length}`);
-  return ok({ ok: true, synced, unsubscribed, deleted, total: allContacts.length, upsertError: firstUpsertErr });
+  console.log(`Sync done: synced=${synced}, unsubscribed=${unsubscribed}, kept_opted_out=${keptOut}, deleted=${deleted}, resend_total=${allContacts.length}`);
+  return ok({ ok: true, synced, unsubscribed, keptOptedOut: keptOut, deleted, total: allContacts.length, upsertError: firstUpsertErr });
 }
 
 // ── Push Contacts to Resend ──────────────────────────────────────────────────
