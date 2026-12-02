@@ -83,6 +83,7 @@ import {
   type BrandIndex,
 } from '../seo-agent/services/brandGuard.ts'
 import { getCalendarContext, renderCalendarBlock, type CalendarContext } from '../seo-agent/services/calendarContext.ts'
+import { informationalIndexes } from './informational.ts'
 import {
   getActiveStoryThemeLock,
   screenStoryScene,
@@ -1063,6 +1064,32 @@ serve(async (req: Request): Promise<Response> => {
         if (error) console.warn(`[organic-orchestrator] wire-up update failed for ${u.id}: ${error.message}`)
       }
       console.log(`[organic-orchestrator] wire-up updates: ${updates.length}`)
+
+      // Close the records that need no decision. The guards above turn a task
+      // they refuse into a dynamic_experiment; the ones they mark
+      // approval_required:false (blog_paused, brand_guard_block,
+      // story_theme_block, a conflict that was re-picked) are information,
+      // yet they sat 'pending' in the approvals queue forever. 61 had piled up
+      // by 2026-12-02. A record another still-active task waits on stays
+      // pending, as before: completing it could release that task without
+      // the output it waits for.
+      const closeIdx = informationalIndexes(emittedTasks)
+      const closeIds = [...closeIdx].map(i => insertedRows[i]?.id).filter((id): id is string => !!id)
+      if (closeIds.length > 0) {
+        const now = new Date().toISOString()
+        const { error } = await supabase
+          .from('seo_tasks')
+          .update({
+            status:       'completed',
+            completed_at: now,
+            updated_at:   now,
+            result_data:  { closed_as: 'informational', closed_by: 'organic-orchestrator' },
+          })
+          .in('id', closeIds)
+          .eq('status', 'pending')
+        if (error) console.warn(`[organic-orchestrator] closing informational records failed: ${error.message}`)
+        else console.log(`[organic-orchestrator] closed ${closeIds.length} informational record(s)`)
+      }
     }
 
     // Per-task emit record, so a "nothing was produced this cycle" run is
