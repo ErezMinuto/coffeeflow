@@ -1,5 +1,5 @@
 -- Checks the views google_campaign_counted_conversions and
--- google_purchase_double_count (migration 20261202120000_google_conversion_goals).
+-- google_purchase_double_count (migration 20261202130000_google_conversion_goals).
 -- Always ends in RAISE EXCEPTION, so every write is rolled back.
 --
 -- Dry-run before applying the migration (nothing persists):

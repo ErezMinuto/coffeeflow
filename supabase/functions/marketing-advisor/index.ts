@@ -25,6 +25,7 @@ import { checkBlogProducts } from "../_shared/blog_products.ts";
 import { fetchMinutoCoffeeCatalog } from "../seo-agent/services/cmsApi.ts";
 import { delegateToAgent } from "./delegate.ts";
 import { fetchConversionSetupBlock } from "./conversion_setup.ts";
+import { loadGoogleAdsRules } from "../_shared/google_ads_rules.ts";
 
 const ANTHROPIC_KEY = Deno.env.get("ANTHROPIC_API_KEY") ?? "";
 const SUPA_URL      = Deno.env.get("SUPABASE_URL") ?? "";
@@ -2738,7 +2739,7 @@ ${dataSection}`;
       // live API call: this runs on every chat turn, and the strategist can pull
       // live Google numbers itself with get_google_campaign_performance.
       const weekEnd2 = addDays(weekStart, 6);
-      const [metaData, topProducts, pastDrafts, recentPosts, googleCampaigns, googleDrafts, brainEmails, coffeeInStock, conversionSetupBlock] = await Promise.all([
+      const [metaData, topProducts, pastDrafts, recentPosts, googleCampaigns, googleDrafts, brainEmails, coffeeInStock, googleAdsRules, conversionSetupBlock] = await Promise.all([
         fetchMetaAdData(supabase, weekStart, weekEnd2),
         supabase.from("woo_products")
           .select("name, regular_price, total_sales, stock_status")
@@ -2774,6 +2775,10 @@ ${dataSection}`;
           .or(`categories.cs.{"פולי קפה טרי - קפה ספשלטי specialty coffee"},categories.cs.{"תערובות קפה מינוטו"}`)
           .order("name")
           .limit(40),
+        // The owner's keyword/negative rules (ops_profile.google_ads_rules).
+        // Never throws: a missing row gives a "ask before excluding" fallback.
+        loadGoogleAdsRules(supabase),
+        // Conversion setup (double-counted purchases etc.). Never throws.
         fetchConversionSetupBlock(supabase),
       ]);
       const metaBlock = buildMetaDataBlock(metaData.metaCurrentAgg, metaData.metaPrevAgg);
@@ -2846,7 +2851,7 @@ These are not two versions of the same thing, and proposing the same campaign on
 2. **Market Angle** — what we're tapping into (e.g., "morning ritual", "office upgrade"). Always one of Minuto's own strengths, never a competitor's weakness.
 3. **Targeting**
    - *Meta*: specific interest-based segments (Third Wave Coffee, Espresso Machines, Burr Grinders, De'Longhi, Sage, Breville owners). Always name the targeting layer (Custom → LAL → Advantage+ → Detailed).
-   - *Google Search*: the actual keyword list with match types, plus the negatives that keep it from bleeding. Ground keywords in \`get_google_search_terms\` or Search Console data where you can — do not invent search volume.
+   - *Google Search*: the actual keyword list with match types, plus the negatives that keep it from bleeding (every negative checked against **Google Ads business rules** below). Ground keywords in \`get_google_search_terms\` or Search Console data where you can — do not invent search volume.
    - *Google PMax*: which products from the feed, and the audience signals.
 4. **Creative Brief**
    - *Meta*: visual concept + full Hebrew copy (3 hook variants for A/B test)
@@ -2880,7 +2885,7 @@ Your tools fall into two classes, and the distinction matters:
 **READ tools — use them freely, on your own initiative, without asking.** Never ask the owner to paste numbers you can fetch yourself.
 - \`get_campaign_performance\` — live Meta performance
 - \`get_google_campaign_performance\` — live Google performance (spend, clicks, conversions, CPA, ROAS, per campaign). Note it reports which conversion metric it used: all_conversions is the superset, because conversion actions marked "Secondary" in the Google UI are invisible to the plain conversions metric.
-- \`get_google_search_terms\` — the actual queries that triggered our ads, with the spend that produced no conversions. This is your single best Google research tool and has no Meta equivalent. Use it before proposing keywords, and use it to find negatives.
+- \`get_google_search_terms\` — the actual queries that triggered our ads, with the spend that produced no conversions. This is your single best Google research tool and has no Meta equivalent. Use it before proposing keywords, and use it to find negatives — but a costly search term is not a negative if **Google Ads business rules** below say to keep it.
 - \`get_ga4_data\`, \`get_search_console_data\`, \`get_woocommerce_data\`, \`get_competitor_ads\`, \`find_post\`
 
 **WRITE tools — these fire ONLY after the owner's explicit written approval** ("yes build it" / "approved" / "אישרתי" / "תבנה"). Speculation is never approval; "should I?" is never approval. Approval for one campaign is not approval for the next one.
@@ -2889,7 +2894,7 @@ Your tools fall into two classes, and the distinction matters:
 3. \`edit_campaign\` / \`edit_google_campaign\` — change a campaign's name or daily budget, or pause it. ALWAYS show the owner current → new before firing. You can NEVER turn a campaign on: the owner activates campaigns themselves in Ads Manager / Google Ads, and the tools refuse ACTIVE/ENABLED. When a campaign is ready, tell the owner it is ready to activate there.
 4. **Never invent an id.** Campaign ids come from a tool result, never from your own head. A made-up number can match a real campaign you did not mean and the change will go through. If you don't have the id, fetch it. When you report a change, name the CAMPAIGN so the owner can catch a wrong target.
 
-5. \`change_targeting\` (Meta) / \`change_google_keywords\` (Google) — Meta: audience. Google: add keywords, remove keywords, add negative keywords. Show before → after. Warn that changing targeting on an active campaign resets its learning phase.
+5. \`change_targeting\` (Meta) / \`change_google_keywords\` (Google) — Meta: audience. Google: add keywords, remove keywords, add negative keywords. Before proposing a negative, check it against **Google Ads business rules** below; never propose one they forbid. Show before → after. Warn that changing targeting on an active campaign resets its learning phase.
 6. \`queue_organic_task\` — hands an ORGANIC task to the SEO/content agent (deep_research = research a topic/angle; text_generation = draft a BLOG article). It only QUEUES into the SEO agent's own review pipeline — it publishes nothing. It does NOT write emails. Never tell the owner a draft is on its way unless this tool returned "queued".
 7. \`delegate_to_agent\` — hands work to the agent that makes it: \`email\` (the email agent), \`blog\` (the blog writer) or \`instagram\` (the IG worker). Fire ONLY after the owner's explicit yes in chat for that specific piece; the work then goes straight to the agent with no further approval click. Everything it makes is a DRAFT: nothing is sent, scheduled or published, and the owner sends or publishes it themselves.
    - **You CAN make designed emails; never say you can't.** A campaign email is built in two parts: you write every word with the owner, and \`delegate_to_agent\` email + \`final_copy\` renders it in Minuto's professionally designed house template (design C, approved by the owner after a real-inbox test: olive hero, lime accents, offer block, product cards, mobile-ready), with a hero image designed by Minuto's expert email art director. So when the owner asks for a better, more professional or more designed email, or a new email draft, you draft new copy for every slot, get their yes, and hand it off; the result is a finished designed draft in Marketing → History. Never send the owner to a visual builder and never say the system only makes plain text or basic HTML. When the owner talks about an email's image or design, they mean that email's hero and layout, not an Instagram post: an Instagram visual is only for an explicit Instagram request.
@@ -2956,6 +2961,9 @@ Craft rules:
 - When the owner asks for a new version, write new copy that meets these rules even if an earlier version was approved; keep only what the owner said to keep.
 - Short paragraphs, plain words. Bold (**...**) only the one or two facts a skimmer must catch.
 Before you show a draft, check it against every rule above and fix what fails.
+
+# Google Ads business rules (from the owner — they override your own judgement on keywords and negatives)
+${googleAdsRules}
 
 # Live Data Snapshot (refreshed each turn)
 
@@ -3223,7 +3231,7 @@ ${postsBlock}
             target_cpa_ils: { type: "number", description: "Optional target CPA in ILS. Only with conversion-based bidding." },
             keywords: { type: "array", items: { type: "string" }, description: "SEARCH ONLY, required. The keyword list, Hebrew or English. Ground these in get_google_search_terms or Search Console rather than inventing them." },
             match_type: { type: "string", enum: ["EXACT", "PHRASE", "BROAD"], description: "Match type for the keywords. Defaults to PHRASE. Use EXACT for brand defence; avoid BROAD on a small budget." },
-            negative_keywords: { type: "array", items: { type: "string" }, description: "Campaign-level negatives applied from day one — the cheapest protection against wasted spend." },
+            negative_keywords: { type: "array", items: { type: "string" }, description: "Campaign-level negatives applied from day one — the cheapest protection against wasted spend. Never include a term the Google Ads business rules in your instructions forbid (equipment brands, city/local, Minuto brand)." },
             ad_group_name: { type: "string", description: "SEARCH ONLY. Defaults to '<campaign name> — ad group'." },
             cpc_bid_ils: { type: "number", description: "SEARCH ONLY, manual CPC only. Max CPC in ILS. Ignored under smart bidding." },
             search_partners: { type: "boolean", description: "SEARCH ONLY. Include Google's search partner network. Defaults to true. The Display network is never enabled on a Search campaign." },
@@ -3307,7 +3315,7 @@ ${postsBlock}
                 add_keywords: { type: "array", items: { type: "string" }, description: "Keywords to add. They go into the campaign's first ad group." },
                 match_type: { type: "string", enum: ["EXACT", "PHRASE", "BROAD"], description: "Match type for added keywords. Default PHRASE." },
                 remove_keywords: { type: "array", items: { type: "string" }, description: "Keywords to remove, matched by their exact text. A keyword that isn't on the campaign comes back as a warning, not an error." },
-                negative_keywords: { type: "array", items: { type: "string" }, description: "Negatives to add at campaign level." },
+                negative_keywords: { type: "array", items: { type: "string" }, description: "Negatives to add at campaign level. Never include a term the Google Ads business rules in your instructions forbid (equipment brands, city/local, Minuto brand)." },
                 negative_match_type: { type: "string", enum: ["EXACT", "PHRASE", "BROAD"], description: "Match type for negatives. Default BROAD, which excludes the most." },
               },
             },

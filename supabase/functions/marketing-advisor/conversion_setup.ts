@@ -1,7 +1,7 @@
 // Google Ads conversion setup for the advisor prompts: which conversion
 // actions exist, which purchase actions each campaign counts, and where
 // purchases are double counted. Read from the tables and views google-sync
-// fills in mode=settings (migration 20261202120000_google_conversion_goals).
+// fills in mode=settings (migration 20261202130000_google_conversion_goals).
 //
 // Why the advisor needs it: on 2026-12-02 two PURCHASE actions were in use
 // (PixelYourSite and GA4). A campaign that counts both reports every purchase
