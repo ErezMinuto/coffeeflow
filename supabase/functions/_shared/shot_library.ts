@@ -241,7 +241,11 @@ export function normalizeProductNames(productName: string | undefined, raw: unkn
 // `slug` names the product's real bag photos in upload_images/bag_scenes/
 // (<slug>_window.jpg, <slug>_counter.jpg, …), so a bag shot always shows
 // the right bag without asking a model which bag is in the photo.
-export const PACKSHOTS: Array<{ file: string; slug: string; aliases: string[] }> = [
+// `pack`: special editions ship in a glass JAR, never a bag (owner rule), so
+// every prompt, QA question and label check names a jar for them. Default bag.
+export type PackKind = 'bag' | 'jar'
+export interface Packshot { file: string; slug: string; aliases: string[]; pack?: PackKind }
+export const PACKSHOTS: Packshot[] = [
   { file: 'ARISTO.png',            slug: 'aristo',            aliases: ['aristo', 'אריסטו'] },
   { file: 'BRAZIL.png',            slug: 'brazil',            aliases: ['brazil', 'sertão', 'sertao', 'ברזיל'] },
   { file: 'Dark_CHOCO.png',        slug: 'dark_chocolate',    aliases: ['dark chocolate'] },
@@ -256,9 +260,13 @@ export const PACKSHOTS: Array<{ file: string; slug: string; aliases: string[] }>
   { file: 'STAR_VELVET.png',       slug: 'velvet_star',       aliases: ['velvet star', 'star velvet'] },
   { file: 'TRIESTe.png',           slug: 'triest',            aliases: ['triest', 'trieste', 'טריאסט'] },
   { file: 'yirgachffe.png',        slug: 'yirgacheffe',       aliases: ['yirgacheffe', 'yirgacheffee', 'יירגשף'] },
+  // Special editions (jars). Added 2026-12-02 after a Sweet Leona story failed
+  // three times on "no prepared photo or packshot".
+  { file: 'SWEET_LEONA.png',       slug: 'sweet_leona',       aliases: ['sweet leona'], pack: 'jar' },
+  { file: 'AJI_BOURBON.jpg',       slug: 'aji_bourbon',       aliases: ['aji bourbon'], pack: 'jar' },
 ]
 
-function productEntry(productName: string | undefined) {
+function productEntry(productName: string | undefined): Packshot | null {
   const n = (productName ?? '').toLowerCase()
   return n ? PACKSHOTS.find(p => p.aliases.some(a => n.includes(a))) ?? null : null
 }
@@ -266,6 +274,30 @@ function productEntry(productName: string | undefined) {
 export function packshotFor(productName: string | undefined): string | null {
   const hit = productEntry(productName)
   return hit ? `coffee_bags/${hit.file}` : null
+}
+
+/** 'bag' or 'jar'; a product with no packshot reads as a bag (the old wording). */
+export function packKindFor(productName: string | undefined): PackKind {
+  return productEntry(productName)?.pack ?? 'bag'
+}
+
+/** The products of a shot the pipeline has no picture of. visual-test can
+ *  render neither a scene nor a fallback for these, so a bag shot naming one
+ *  can never succeed. */
+export function productsWithoutPackshot(slots: ShotSlots): string[] {
+  return shotProducts(slots).filter(n => !packshotFor(n))
+}
+
+/** Plural noun for several products: "bags", "jars" or "bags and jars". */
+function packNounPlural(kinds: PackKind[]): string {
+  const set = new Set(kinds)
+  return set.size > 1 ? 'bags and jars' : `${kinds[0] ?? 'bag'}s`
+}
+
+/** The coffees a bag shot can show, for planner prompts. */
+export function packshotCoffeeList(): string {
+  const title = (s: string) => s.replace(/\b\p{L}/gu, c => c.toUpperCase())
+  return PACKSHOTS.map(p => `${title(p.aliases[0])}${p.pack === 'jar' ? ' (jar)' : ''}`).join(', ')
 }
 
 // True when a bag_scenes file name is a photo of this product's bag.
@@ -286,8 +318,10 @@ export function shotEditBrief(shot: ShotDef, slots: ShotSlots): string {
   const moment = resolveMoment(shot, slots.moment)
   switch (shot.id) {
     case 'bag_hero':
-    case 'bag_with_drink':
-      return `The Minuto coffee bag, ${moment}. The bag and its printed label stay exactly as photographed. Warm, calm, natural light.`
+    case 'bag_with_drink': {
+      const k = packKindFor(slots.product_name)
+      return `The Minuto coffee ${k}, ${moment.replace(/\bbag\b/g, k)}. The ${k} and its printed label stay exactly as photographed. Warm, calm, natural light.`
+    }
     case 'bar_moment':
       return `Minuto's espresso bar: ${moment}. Keep the real barista hands, machine and cups exactly as photographed. Warm morning light.`
     case 'roastery':
@@ -308,9 +342,10 @@ export function bagScenePrompt(shot: ShotDef, slots: ShotSlots, ratio: string): 
   const frame = RATIO_WORDS[ratio] ?? ratio
   const names = shotProducts(slots)
   const name = (names[0] ?? 'coffee').trim()
+  const kinds = names.map(packKindFor)
   const bag = names.length > 1
-    ? `the ${names.length} real Minuto coffee bags from the reference images (${names.map(n => `"${n}"`).join(', ')}), sealed and standing upright side by side, slightly staggered, every label facing the camera`
-    : `the real Minuto "${name}" coffee bag from the reference image, sealed and standing upright`
+    ? `the ${names.length} real Minuto coffee ${packNounPlural(kinds)} from the reference images (${names.map(n => `"${n}"`).join(', ')}), sealed and standing upright side by side, slightly staggered, every label facing the camera`
+    : `the real Minuto "${name}" coffee ${kinds[0] ?? 'bag'} from the reference image, sealed and standing upright`
   const scene: Record<string, string> = {
     'the bag on the counter': `${bag} on a warm wooden café counter, a few freshly roasted coffee beans beside it, soft morning window light`,
     'the bag in daylight': `${bag} on a pale stone surface by a window, bright natural daylight and soft shadows`,
@@ -324,7 +359,7 @@ export function bagScenePrompt(shot: ShotDef, slots: ShotSlots, ratio: string): 
     'the bag and a cup outdoors': `${bag} on a weathered wooden outdoor café table beside a freshly made cappuccino in a ceramic cup on its saucer, open shade, a leafy street softly out of focus behind`,
   }
   const moment = resolveMoment(shot, slots.moment)
-  return `Scene: a ${frame} editorial photograph of ${scene[moment] ?? scene['the bag on the counter']}.\n\n` + BAG_PHOTO_STYLE + '\n\n' + bagSceneRules(frame, names.length || 1)
+  return `Scene: a ${frame} editorial photograph of ${scene[moment] ?? scene['the bag on the counter']}.\n\n` + BAG_PHOTO_STYLE + '\n\n' + bagSceneRules(frame, names.length || 1, kinds)
 }
 
 // Owner, 2026-11-18: images should look like a real photographer took them.
@@ -337,7 +372,8 @@ export const BAG_PHOTO_STYLE = 'Shot by a professional lifestyle photographer on
 export const NO_DRINK_STEAM = 'Any cup or glass of coffee shows no steam or vapour rising from it.'
 export const DRINK_STEAM_CHECK = 'Is the drink free of any steam, vapour or wisp rising from it?'
 
-export function bagSceneRules(frame: string, count = 1): string {
+export function bagSceneRules(frame: string, count = 1, kinds: PackKind[] = []): string {
+  if (kinds.includes('jar')) return jarSceneRules(frame, count, kinds)
   if (count > 1) {
     return `Hard rules: show all ${count} bags from the references, each exactly once, every bag SEALED and upright (never open, torn or spilling). ` +
       `Each bag keeps its exact proportions, stag logo, "MINUTO Café Roastery" wordmark and label artwork; do not redraw, simplify or invent label text. ` +
@@ -352,6 +388,43 @@ export function bagSceneRules(frame: string, count = 1): string {
     `${NO_DRINK_STEAM} ` +
     `No other bags or packaging, no people, no hands, no added text, numbers, prices, signs or logos anywhere except what is printed on the real bag. ` +
     `Premium, warm, natural photography for a specialty coffee roastery's Instagram. ${frame[0].toUpperCase()}${frame.slice(1)} frame.`
+}
+
+// Rules when any product is a jar. A jar has no stag logo or MINUTO wordmark,
+// so the bag rules would tell the model to draw them onto it.
+function jarSceneRules(frame: string, count: number, kinds: PackKind[]): string {
+  const hasBag = kinds.includes('bag')
+  const keeps = [
+    hasBag ? `each bag keeps its exact proportions, stag logo, "MINUTO Café Roastery" wordmark and label artwork` : '',
+    `${count > 1 ? 'each jar' : 'the jar'} keeps its exact shape, glass colour, lid and label artwork`,
+  ].filter(Boolean).join('; ')
+  const what = count > 1 ? `all ${count} ${packNounPlural(kinds)} from the references, each exactly once` : 'the jar from the reference exactly once'
+  const sealed = count > 1 ? 'every one SEALED and upright, every jar lid closed' : 'SEALED and upright, its lid closed'
+  return `Hard rules: show ${what}, ${sealed} (never open, tipped over, torn or spilling). ` +
+    `${keeps[0].toUpperCase()}${keeps.slice(1)}; do not redraw, simplify or invent label text. A jar is never shown as a bag. ` +
+    `${count > 1 ? 'Every label faces' : 'The label faces'} the camera and is in sharp focus. Any loose coffee beans are medium-roasted, light-cinnamon brown, not black or oily. ` +
+    `${NO_DRINK_STEAM} ` +
+    `No other bags, jars or packaging, no people, no hands, no added text, numbers, prices, signs or logos anywhere except what is printed on the real labels. ` +
+    `Premium, warm, natural photography for a specialty coffee roastery's Instagram. ${frame[0].toUpperCase()}${frame.slice(1)} frame.`
+}
+
+/** Label check for a scene with a jar in it; null when every product is a
+ *  bag (visual-test then keeps generate-campaign's bag check, unchanged). */
+export function packLabelCheckPrompt(names: string[]): string | null {
+  const kinds = names.map(packKindFor)
+  if (!kinds.includes('jar')) return null
+  const items = names.map((n, i) => `${n} (${kinds[i]})`).join(', ')
+  const noun = names.length > 1 ? packNounPlural(kinds) : kinds[0]
+  return `You are a strict brand-compliance checker for a coffee roastery's marketing image. Compare the generated image with the reference ${names.length > 1 ? 'images' : 'image'}.
+Expected: exactly the ${names.length} reference ${noun} (${items}), each once.
+FAIL the image if ANY of these is true:
+- an expected item is missing, appears more than once, or an unexpected/invented bag, jar or other packaging appears
+- a jar is shown as a bag, or a bag as a jar
+${kinds.includes('bag') ? '- the large wordmark on any bag is not exactly "MINUTO" or the line under it is not exactly "Café Roastery" (check every letter)\n' : ''}- the product name printed on any label is misspelled, hidden or cut off, or differs from the name printed on its reference
+- any label artwork, glass colour, lid or colours clearly differ from its reference (ignore the tiny fine-print lines; they are always unreadable and do not count)
+- a bag is open, torn or spilling, or a jar is open, tipped over or spilling
+- there are people or hands, or any added text, numbers, prices or logos outside the labels
+Reply with JSON only: {"pass": true|false, "issues": ["short reason", ...]}`
 }
 
 // Generated still lifes: one positive scene, about 50 words, written for the
@@ -424,18 +497,20 @@ export function shotChecklist(shot: ShotDef, slots: ShotSlots): string[] {
     case 'bag_with_drink': {
       const names = shotProducts(slots)
       if (names.length > 1) {
+        const ks = packNounPlural(names.map(packKindFor))
         return [ground, text,
-          `Are exactly ${names.length} Minuto coffee bags the main subject, each shown once?`,
-          `Do the bags' printed labels read clearly as ${names.join(', ')}?`,
-          'Are the bags sealed and upright, with no people, hands or other packaging in the image?',
-          ...(shot.id === 'bag_with_drink' ? ['Is there a finished coffee drink next to the bags?', DRINK_STEAM_CHECK] : [])]
+          `Are exactly ${names.length} Minuto coffee ${ks} the main subject, each shown once?`,
+          `Do the ${ks}' printed labels read clearly as ${names.join(', ')}?`,
+          `Are the ${ks} sealed and upright, with no people, hands or other packaging in the image?`,
+          ...(shot.id === 'bag_with_drink' ? [`Is there a finished coffee drink next to the ${ks}?`, DRINK_STEAM_CHECK] : [])]
       }
       // Packshots are studio images by design, so no "real photograph" question.
+      const k = packKindFor(slots.product_name)
       return [ground, text,
-        'Is exactly one Minuto coffee bag the main subject?',
-        `Does the bag's printed label read clearly and match the real ${slots.product_name ?? 'product'} bag?`,
-        'Is the bag sealed and upright, with no people, hands or other packaging in the image?',
-        ...(shot.id === 'bag_with_drink' ? ['Is there a finished coffee drink next to the bag?', DRINK_STEAM_CHECK] : [])]
+        `Is exactly one Minuto coffee ${k} the main subject?`,
+        `Does the ${k}'s printed label read clearly and match the real ${slots.product_name ?? 'product'} ${k}?`,
+        `Is the ${k} sealed and upright, with no people, hands or other packaging in the image?`,
+        ...(shot.id === 'bag_with_drink' ? [`Is there a finished coffee drink next to the ${k}?`, DRINK_STEAM_CHECK] : [])]
     }
     case 'bar_moment':
       // A recreated STILL scene: no hands, nothing pouring, no invented marks
@@ -545,6 +620,7 @@ ${plannerShotMenu()}
 
 An Instagram visual's brief (destination "ig_post") carries, in this order: caption_he (the same caption the post will publish), shot_type, shot_slots { moment (copy one of that shot's moments verbatim), product_name (exact Minuto product name, bag shots only), product_names (optional, bag shots only: 2-3 exact Minuto product names shown together, the first equal to product_name), drink (finished_drink only, e.g. "cappuccino") }. ${sceneRule}
 - Bag shots (bag_hero, bag_with_drink) when the post features a Minuto coffee. They use real photos of the bag. A bag shot may show 2-3 coffees together when the caption has one clear theme that ties them (our Ethiopian coffees, light vs dark roast, a gift trio for the holidays): list them in product_names and write the caption about that theme.
+- A bag shot can only show a coffee we have a studio photo of: ${packshotCoffeeList()}. Any other coffee gets no bag shot. "(jar)" coffees are special editions sold in a glass jar: their caption never calls the packaging a bag (שקית).
 - Lifestyle bag moments (at home, on a picnic, a balcony, camping, outdoors) are real-photographer lifestyle photos of the bag out in the world.
 - Image mix (owner, 2026-11-18): about 80% of Instagram images are lifestyle (a lifestyle bag moment, or finished_drink / brew_ritual with a scene_brief that starts "LIFESTYLE:" and names the place) and the rest are Minuto's own bar or roastery (bar_moment, roastery) from its real photos.
 - Hands, pours and the espresso machine come only from real photos: pick bar_moment (or roastery for roasting). brew_ritual, finished_drink and beans_closeup are still scenes with no hands and nothing pouring.
@@ -559,8 +635,8 @@ export function shotSceneSummary(shot: ShotDef, slots: ShotSlots): string {
   const moment = resolveMoment(shot, slots.moment)
   const what = shot.needs_product
     ? (shotProducts(slots).length > 1
-      ? `the Minuto ${shotProducts(slots).join(' + ')} coffee bags together, ${moment}`
-      : `the Minuto ${slots.product_name ?? ''} coffee bag, ${moment}`).replace(/\s+/g, ' ')
+      ? `the Minuto ${shotProducts(slots).join(' + ')} coffee ${packNounPlural(shotProducts(slots).map(packKindFor))} together, ${moment}`
+      : `the Minuto ${slots.product_name ?? ''} coffee ${packKindFor(slots.product_name)}, ${moment.replace(/\bbag\b/g, packKindFor(slots.product_name))}`).replace(/\s+/g, ' ')
     : shot.id === 'finished_drink'
       ? `a ${slots.drink ?? 'cappuccino'} in a Minuto cup, ${moment}, still life`
       : moment
