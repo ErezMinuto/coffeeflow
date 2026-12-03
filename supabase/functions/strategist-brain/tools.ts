@@ -20,6 +20,7 @@ import {
 } from '../_shared/segment_facts.ts'
 import { fetchKeywordResearch } from '../_shared/keyword_research.ts'
 import { blogResearchProblems, cannibalVerdict, indexResearch, normKeyword } from '../_shared/blog_keyword_gate.ts'
+import { firstHealthHit, HEALTH_RULE } from '../_shared/health_topics.ts'
 import { checkCannibalizationForQueue } from '../seo-agent/cannibalizationCheck.ts'
 import {
   getCurrentCapabilities, getOpsProfile, getResearchFindings, getSeoLearnings, handleEmitInnovationPitch, RESEARCH_TOOL_DEFS,
@@ -549,6 +550,10 @@ async function handleConcludeBrief(
       if (r.action_type !== 'content_blog') continue
       const at = `recommendations[${i}] "${r.title}"`
       const params = (r.action_params ?? {}) as Record<string, unknown>
+      // Owner rule: no health content on the blog. Checked first: no amount of
+      // research makes a health article acceptable.
+      const health = firstHealthHit([r.title, params.keyword, params.topic, ...(Array.isArray(params.key_points) ? params.key_points : [])])
+      if (health) { problems.push(`${at}: about health ("${health.text}", term: ${health.term}). ${HEALTH_RULE}`); continue }
       const grounded = blogResearchProblems(params, index)
       if (grounded.length) { problems.push(`${at}: ${grounded.join('; ')}`); continue }
       const kw = String(params.keyword)
@@ -823,7 +828,7 @@ export const BRAIN_TOOLS: BrainToolDefinition[] = [
               title: { type: 'string' },
               rationale: { type: 'string' },
               action_type: { type: 'string', enum: ['email_campaign', 'content_blog', 'content_ig', 'ad_meta', 'ad_google', 'none'], description: 'what the executor will draft: an email-campaign draft, a blog draft, an IG draft, a PAUSED Meta ad, a PAUSED Google Search ad, or none (pure advice). Ads are only ever created PAUSED; Erez alone activates them. Check active_paid_campaigns first: do not duplicate or overlap a running campaign (to scale a winner, recommend it as advice with action_type none).' },
-              action_params: { type: 'object', description: 'draft inputs. email_campaign: {target_segment (an RFM segment from customer_segments.by_segment), reachable_opted_in (the opted_in_reachable of that segment, copied from the data), angle, products[], subject_he}; the title or rationale states the reachable count. conclude_brief checks the segment, reachable_opted_in, every customer count in the text and the audience description against the segment data, and refuses a segment below ops_profile.strategist_loop.min_email_reachable opted-in customers. content_blog: {keyword (EXACTLY a keyword returned by get_keyword_research), research {source: search_console|google_ads, keyword (same keyword)}, topic, key_points[], why_now, products[] (1+ EXACT names from the Minuto coffee lineup; products[0] is the banner bag — conclude_brief rejects any other name and returns the lineup)}. content_ig: {caption_he (written FIRST), hashtags[], media_type(feed_image|story), aspect(feed_square|story), shot_type (from the shot menu, picked for the caption), shot_slots {moment, product_name (bag shots only), drink (finished_drink only)}, scene_brief (optional context)}. ad_meta: {product (EXACT lineup name; its real bag photo is the ad image), angle, audience, daily_budget_ils (<=100), duration_days, objective?}. ad_google (Search only): {keywords[] (grounded in search terms / Search Console), product (EXACT lineup name) or landing_url (minuto.co.il), angle, daily_budget_ils (<=100), duration_days}. Max 2 ad recommendations per brief.' },
+              action_params: { type: 'object', description: 'draft inputs. email_campaign: {target_segment (an RFM segment from customer_segments.by_segment), reachable_opted_in (the opted_in_reachable of that segment, copied from the data), angle, products[], subject_he}; the title or rationale states the reachable count. conclude_brief checks the segment, reachable_opted_in, every customer count in the text and the audience description against the segment data, and refuses a segment below ops_profile.strategist_loop.min_email_reachable opted-in customers. content_blog (NEVER about health: owner rule, conclude_brief refuses it): {keyword (EXACTLY a keyword returned by get_keyword_research), research {source: search_console|google_ads, keyword (same keyword)}, topic, key_points[], why_now, products[] (1+ EXACT names from the Minuto coffee lineup; products[0] is the banner bag — conclude_brief rejects any other name and returns the lineup)}. content_ig: {caption_he (written FIRST), hashtags[], media_type(feed_image|story), aspect(feed_square|story), shot_type (from the shot menu, picked for the caption), shot_slots {moment, product_name (bag shots only), drink (finished_drink only)}, scene_brief (optional context)}. ad_meta: {product (EXACT lineup name; its real bag photo is the ad image), angle, audience, daily_budget_ils (<=100), duration_days, objective?}. ad_google (Search only): {keywords[] (grounded in search terms / Search Console), product (EXACT lineup name) or landing_url (minuto.co.il), angle, daily_budget_ils (<=100), duration_days}. Max 2 ad recommendations per brief.' },
               success_metric: {
                 type: 'object',
                 description: 'ATTRIBUTABLE: prefer a revenue / repeat-purchase proxy over a noisy segment-count. Name the data source and a baseline value now.',
