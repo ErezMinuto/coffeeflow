@@ -230,13 +230,40 @@ serve(async (req) => {
       console.error("Insert error:", insertErr.message);
     }
 
+    // 4b. No sent row yet: a large send writes them batch by batch, and Resend
+    // can report an email before its batch's rows land. Look again now that
+    // this event is stored. generate-campaign adopts orphans right after it
+    // writes the sent rows, so whichever of the two runs second links the
+    // event; the UPDATE only claims a row still NULL, so one side counts it.
+    let linkedCampaignId = campaignId;
+    if (!campaignId && !insertErr && eventType !== "sent") {
+      const { data: lateSend } = await supabase
+        .from("campaign_events")
+        .select("campaign_id, user_id")
+        .eq("resend_email_id", resendEmailId)
+        .eq("event_type", "sent")
+        .not("campaign_id", "is", null)
+        .limit(1)
+        .maybeSingle();
+      if (lateSend?.campaign_id) {
+        const { data: claimed } = await supabase
+          .from("campaign_events")
+          .update({ campaign_id: lateSend.campaign_id, user_id: lateSend.user_id })
+          .eq("resend_email_id", resendEmailId)
+          .eq("event_type", eventType)
+          .is("campaign_id", null)
+          .select("id");
+        if (Array.isArray(claimed) && claimed.length > 0) linkedCampaignId = lateSend.campaign_id;
+      }
+    }
+
     // 5. Update campaign aggregate stats
     const statCol = STAT_COLUMN[eventType];
-    if (statCol && campaignId) {
+    if (statCol && linkedCampaignId) {
       // Incremented in the database: a read-then-write here lost counts when
       // Resend delivered two events for the same campaign at once.
       const { error: statErr } = await supabase.rpc("increment_campaign_stat", {
-        p_campaign_id: campaignId,
+        p_campaign_id: linkedCampaignId,
         p_column: statCol,
       });
       if (statErr) {
@@ -255,7 +282,9 @@ serve(async (req) => {
 
     // 7. Auto-unsubscribe on hard bounce
     if (eventType === "bounced" && recipientEmail) {
-      const bounceType = data.bounce?.type || "";
+      // Resend sends "Permanent" / "Transient"; compare case-insensitively
+      // (a case-sensitive check never matched, so hard bounces stayed opted in).
+      const bounceType = String(data.bounce?.type || "").toLowerCase();
       if (bounceType === "hard" || bounceType === "permanent") {
         console.log("Auto-unsubscribing hard-bounced email:", recipientEmail);
         await supabase

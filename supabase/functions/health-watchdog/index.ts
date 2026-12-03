@@ -826,7 +826,9 @@ serve(runLogged('health-watchdog', async (req, _log) => {
   // ── 6. Emit findings → ONE consolidated dynamic_experiment task ──────
   if (findings.length === 0) {
     console.log('[health-watchdog] all healthy, no task created')
-    return jsonResponse({ ok: true, healthy: true, findings_count: 0, approval_digest: digestStatus })
+    // A healthy run supersedes any earlier report still waiting in the queue.
+    const superseded = await closeSupersededHealthAlerts(supabase, null)
+    return jsonResponse({ ok: true, healthy: true, findings_count: 0, approval_digest: digestStatus, superseded })
   }
 
   // Repeating, concrete bugs → strategist_signals for the fixer agent.
@@ -866,7 +868,10 @@ serve(runLogged('health-watchdog', async (req, _log) => {
     console.error(`[health-watchdog] task insert failed: ${error.message}`)
     return jsonResponse({ ok: false, error: error.message, email_status: emailStatus, findings, signals }, 500)
   }
-  return jsonResponse({ ok: true, healthy: false, findings_count: findings.length, task_id: data.id, email_status: emailStatus, findings, signals })
+  // Today's report replaces the earlier ones (each lists everything still
+  // wrong), so only the newest stays in the approvals queue.
+  const superseded = await closeSupersededHealthAlerts(supabase, data.id)
+  return jsonResponse({ ok: true, healthy: false, findings_count: findings.length, task_id: data.id, email_status: emailStatus, findings, signals, superseded })
 }, {
   // Findings are the watchdog's OUTPUT, not its failure: a run that found
   // problems still ends 'success', so the runtime sentinel (which reads
@@ -895,3 +900,35 @@ serve(runLogged('health-watchdog', async (req, _log) => {
     }
   },
 }))
+
+// Close pending health_alert reports older than `keepId` (or all of them when
+// a run found nothing). Each report lists every finding still open and the
+// owner gets each one by email, so an older one carries nothing the newest
+// doesn't. Before this, a pending report was kept forever: 31 had piled up in
+// the approvals queue by 2026-12-02. Never throws; returns how many it closed.
+// deno-lint-ignore no-explicit-any
+async function closeSupersededHealthAlerts(supabase: any, keepId: string | null): Promise<number> {
+  try {
+    const now = new Date().toISOString()
+    let q = supabase
+      .from('seo_tasks')
+      .update({
+        status:       'completed',
+        completed_at: now,
+        updated_at:   now,
+        result_data:  { closed_as: 'superseded', closed_by: 'health-watchdog', superseded_by: keepId },
+      })
+      .eq('task_type', 'dynamic_experiment')
+      .eq('task_subtype', 'health_alert')
+      .eq('status', 'pending')
+    if (keepId) q = q.neq('id', keepId)
+    const { data, error } = await q.select('id')
+    if (error) { console.warn(`[health-watchdog] closing superseded alerts failed: ${error.message}`); return 0 }
+    const n = Array.isArray(data) ? data.length : 0
+    if (n > 0) console.log(`[health-watchdog] closed ${n} superseded health_alert task(s)`)
+    return n
+  } catch (e: any) {
+    console.warn(`[health-watchdog] closing superseded alerts threw: ${e?.message ?? e}`)
+    return 0
+  }
+}

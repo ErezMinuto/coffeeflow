@@ -83,6 +83,8 @@ import {
   type BrandIndex,
 } from '../seo-agent/services/brandGuard.ts'
 import { getCalendarContext, renderCalendarBlock, type CalendarContext } from '../seo-agent/services/calendarContext.ts'
+import { informationalIndexes } from './informational.ts'
+import { healthBlockedIndexes } from './health_gate.ts'
 import {
   getActiveStoryThemeLock,
   screenStoryScene,
@@ -521,6 +523,34 @@ serve(async (req: Request): Promise<Response> => {
       `experiments=${emittedExperiments.length} ` +
       `tasks=${emittedTasks.length}`,
     )
+
+    // ── 5-pre-health. NO HEALTH CONTENT ON THE BLOG (owner rule 2026-12-02)
+    // An article about health is not queued, nor anything hanging off it.
+    // Converted in place (indexes stay valid) into a record that needs no
+    // decision (approval_required:false), which is closed straight away.
+    {
+      const blocked = healthBlockedIndexes(emittedTasks)
+      for (const [i, why] of blocked) {
+        const et = emittedTasks[i]
+        const original = { task_type: et.task_type, task_subtype: et.task_subtype ?? null, brief: et.brief_data }
+        et.task_type    = 'dynamic_experiment'
+        et.task_subtype = 'health_topic_block'
+        et.brief_data   = {
+          description:
+            `Not queued: the owner does not want health content on the blog. ` +
+            (i === why.root
+              ? `This ${original.task_type} task is about health ("${why.text}", term: ${why.term}). `
+              : `This ${original.task_type} task belongs to a blocked health article. `) +
+            `Do not propose health topics (effects on the body, diseases, weight, calories, cholesterol, pregnancy).`,
+          approval_required: false,
+          details: { conflict_subtype: 'health_topic_block', term: why.term, matched: why.text, original_task_type: original.task_type, original_task_subtype: original.task_subtype, original_brief: original.brief },
+        } as unknown as typeof et.brief_data
+        et.rationale = `[health-rule] did NOT queue — ${et.rationale ?? ''}`.trim()
+        delete et.experiment_group
+        delete et.variation_label
+      }
+      if (blocked.size > 0) console.warn(`[organic-orchestrator] health rule: ${blocked.size} task(s) not queued`)
+    }
 
     // ── 5-pre. BLOG PAUSE (SEO agent build plan, Phase 0) ─────────────
     // Blog posts wait until the strategist owns SEO and writes one only when
@@ -1063,6 +1093,32 @@ serve(async (req: Request): Promise<Response> => {
         if (error) console.warn(`[organic-orchestrator] wire-up update failed for ${u.id}: ${error.message}`)
       }
       console.log(`[organic-orchestrator] wire-up updates: ${updates.length}`)
+
+      // Close the records that need no decision. The guards above turn a task
+      // they refuse into a dynamic_experiment; the ones they mark
+      // approval_required:false (blog_paused, brand_guard_block,
+      // story_theme_block, a conflict that was re-picked) are information,
+      // yet they sat 'pending' in the approvals queue forever. 61 had piled up
+      // by 2026-12-02. A record another still-active task waits on stays
+      // pending, as before: completing it could release that task without
+      // the output it waits for.
+      const closeIdx = informationalIndexes(emittedTasks)
+      const closeIds = [...closeIdx].map(i => insertedRows[i]?.id).filter((id): id is string => !!id)
+      if (closeIds.length > 0) {
+        const now = new Date().toISOString()
+        const { error } = await supabase
+          .from('seo_tasks')
+          .update({
+            status:       'completed',
+            completed_at: now,
+            updated_at:   now,
+            result_data:  { closed_as: 'informational', closed_by: 'organic-orchestrator' },
+          })
+          .in('id', closeIds)
+          .eq('status', 'pending')
+        if (error) console.warn(`[organic-orchestrator] closing informational records failed: ${error.message}`)
+        else console.log(`[organic-orchestrator] closed ${closeIds.length} informational record(s)`)
+      }
     }
 
     // Per-task emit record, so a "nothing was produced this cycle" run is
