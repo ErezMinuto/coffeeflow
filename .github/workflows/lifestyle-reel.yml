@@ -1,0 +1,152 @@
+name: Lifestyle reel (AI, test only)
+
+# Phase A of AI lifestyle Reels (owner approval 2026-12-04): a MANUAL tool that turns
+# the owner's café photos into a vertical Reel with Gemini Omni, then Remotion.
+# Artifact only: it reads photos/packshots from Storage, never writes to Supabase,
+# and never publishes. Pipeline and QA policy: scripts/reel/lifestyle/lifestyle.py.
+#
+# Two runs, with the owner's approval in between:
+#   1. stage=people   swaps real customers for FICTIONAL people (owner rule: never
+#                     animate a customer's face). Download the artifact and check the stills.
+#   2. stage=animate  same spec + people_run=<run id of step 1>. Animates, QAs, renders.
+#      (A spec with no "replace_person" shot can go straight to step 2.)
+#
+# Spec example: scripts/reel/lifestyle/example-spec.json. Cost ceiling is printed
+# before any paid call (about $0.07 per generated second, at most 2 tries per shot).
+#
+# Secrets: GEMINI_API_KEY, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY.
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: 'people (replace customers, then review) or animate (make the reel)'
+        required: true
+        type: choice
+        options: [people, animate]
+      spec:
+        description: 'Spec JSON (see scripts/reel/lifestyle/example-spec.json)'
+        required: true
+        type: string
+      people_run:
+        description: 'stage=animate: run id of the approved people run (needed when a shot replaces a person)'
+        required: false
+        type: string
+  pull_request:
+    paths:
+      - 'scripts/reel/lifestyle/**'
+      - 'video/src/LifestyleReel.jsx'
+      - 'video/src/index.jsx'
+      - '.github/workflows/lifestyle-reel.yml'
+
+permissions:
+  contents: read
+  actions: read   # download the people run's artifact
+
+concurrency:
+  group: lifestyle-reel-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  # PRs: no paid calls. Unit tests, spec check and a Remotion bundle check only.
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: video/package-lock.json
+      - name: Unit tests
+        run: python3 -m unittest discover -s scripts/reel/lifestyle -p 'test_*.py' -v
+      - name: Example spec is valid
+        run: python3 scripts/reel/lifestyle/lifestyle.py check --spec scripts/reel/lifestyle/example-spec.json
+      - name: Remotion compositions compile
+        working-directory: video
+        run: |
+          npm ci
+          npx remotion browser ensure
+          npx remotion compositions src/index.jsx | tee /dev/stderr | grep -q LifestyleReel
+
+  make:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write spec
+        env:
+          SPEC: ${{ inputs.spec }}
+        run: |
+          # The spec arrives via env, never inlined into the script.
+          printf '%s' "$SPEC" > spec.json
+          python3 scripts/reel/lifestyle/lifestyle.py check --spec spec.json
+
+      - name: Download approved people
+        if: inputs.stage == 'animate' && inputs.people_run != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: lifestyle-people
+          path: people
+          run-id: ${{ inputs.people_run }}
+          github-token: ${{ github.token }}
+
+      - name: People stage
+        if: inputs.stage == 'people'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: python3 scripts/reel/lifestyle/lifestyle.py people --spec spec.json --out out
+
+      - name: Animate stage
+        if: inputs.stage == 'animate'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          people_arg=()
+          [[ -d people ]] && people_arg=(--people people)
+          python3 scripts/reel/lifestyle/lifestyle.py animate --spec spec.json --out out "${people_arg[@]}"
+
+      - name: Setup Node
+        if: inputs.stage == 'animate'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: video/package-lock.json
+
+      - name: Render
+        if: inputs.stage == 'animate'
+        working-directory: video
+        run: |
+          npm ci
+          npx remotion browser ensure
+          npx remotion render src/index.jsx LifestyleReel ../out/reel.mp4 --props=../out/props.json --crf 18
+
+      - name: Summary
+        if: always()
+        run: |
+          [[ -f out/report.md ]] && cat out/report.md >> "$GITHUB_STEP_SUMMARY" || echo "No report written." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attach people stills
+        if: always() && inputs.stage == 'people'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lifestyle-people
+          path: out/
+          retention-days: 14
+
+      - name: Attach reel
+        if: always() && inputs.stage == 'animate'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lifestyle-reel
+          path: out/
+          retention-days: 14
