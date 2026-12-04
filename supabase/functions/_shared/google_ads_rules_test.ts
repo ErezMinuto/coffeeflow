@@ -48,3 +48,28 @@ Deno.test('loadGoogleAdsRules never throws', async () => {
   assertStringIncludes(ok, 'ascaso')
   assertEquals(ok.includes('missing'), false)
 })
+
+// ── forbiddenNegatives ───────────────────────────────────────────────────────
+import { forbiddenNegatives } from './google_ads_rules.ts'
+
+Deno.test('forbiddenNegatives: catches listed brands, cities and own brand; keeps the rest', async () => {
+  const v = await migratedValue()
+  const negs = [
+    'ECM', 'rocket espresso', '"Profitec Pro 600"', '[bialetti]', 'מקינטה', 'במינוטו', 'בית קפה מינוטו רחובות',
+    'קפה ירוק', 'free', 'מתכון', 'jobs', 'ascaso', 'Moccamaster', 'near me', 'קפה אשקלון',
+    'rocketship', 'ecmo', 'פולי קפה ירוקים', 'מינוטור',
+  ]
+  const hits = forbiddenNegatives(negs, v).map(h => h.negative)
+  assertEquals(hits, ['ECM', 'rocket espresso', '"Profitec Pro 600"', '[bialetti]', 'מקינטה', 'במינוטו', 'בית קפה מינוטו רחובות', 'near me', 'קפה אשקלון'])
+})
+
+Deno.test('forbiddenNegatives: reports the example and group it hit', async () => {
+  assertEquals(forbiddenNegatives(['near me coffee'], await migratedValue()), [{ negative: 'near me coffee', matches: 'near me', group: 'city_and_local' }])
+})
+
+Deno.test('forbiddenNegatives: deliberate exclusions are allowed, missing/malformed rules check nothing', async () => {
+  assertEquals(forbiddenNegatives(['ascaso', 'moccamaster'], await migratedValue()), [])
+  for (const v of [null, {}, [], 'x', { never_negative: [] }]) assertEquals(forbiddenNegatives(['ECM', 'מינוטו'], v), [])
+  assertEquals(forbiddenNegatives('ECM', await migratedValue()), [])
+  assertEquals(forbiddenNegatives([7, null, ''], await migratedValue()), [])
+})

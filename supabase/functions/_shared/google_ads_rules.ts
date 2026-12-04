@@ -62,13 +62,76 @@ export function formatGoogleAdsRules(value: unknown): string {
   return [...lines, `(Recorded by the ${src || 'owner'}. A negative that breaks these rules needs the owner's explicit OK for that exact term.)`].join('\n')
 }
 
-/** Reads the row and formats it. Never throws: a read error gives the fallback. */
-export async function loadGoogleAdsRules(supabase: SupabaseLike): Promise<string> {
+/** The raw row value, or null when the row is missing or unreadable. Never throws. */
+export async function fetchGoogleAdsRulesValue(supabase: SupabaseLike): Promise<unknown> {
   try {
     const { data, error } = await supabase.from('ops_profile').select('value').eq('key', GOOGLE_ADS_RULES_KEY).maybeSingle()
-    if (error) return MISSING
-    return formatGoogleAdsRules(data?.value)
+    return error ? null : (data?.value ?? null)
   } catch {
-    return MISSING
+    return null
   }
+}
+
+/** Reads the row and formats it. Never throws: a read error gives the fallback. */
+export async function loadGoogleAdsRules(supabase: SupabaseLike): Promise<string> {
+  return formatGoogleAdsRules(await fetchGoogleAdsRulesValue(supabase))
+}
+
+// ── Deterministic check of proposed negatives ────────────────────────────────
+// Catches only what the row lists by name (the never_negative examples); a city
+// or brand the row does not list is left to the prompt. Terms in
+// deliberate_exclusions are allowed: they are the owner's own exceptions.
+
+/** Lower-cased word tokens; match-type syntax ("x", [x], +x, -x) is dropped. */
+function tokens(s: string): string[] {
+  return s.toLowerCase().normalize('NFC').split(/[^\p{L}\p{N}]+/u).filter(Boolean)
+}
+
+// One-letter Hebrew prefixes (ב, ה, ו, כ, ל, מ, ש): "במינוטו" still names מינוטו.
+const HE_PREFIX = /^[בהוכלמש]/
+
+function tokenEq(neg: string, ex: string, first: boolean): boolean {
+  if (neg === ex) return true
+  return first && /^\p{Script=Hebrew}/u.test(ex) && neg.length === ex.length + 1 && HE_PREFIX.test(neg) && neg.slice(1) === ex
+}
+
+/** True when the example's tokens appear, in order and adjacent, in the negative. */
+function containsSeq(neg: string[], ex: string[]): boolean {
+  if (!ex.length || ex.length > neg.length) return false
+  for (let i = 0; i + ex.length <= neg.length; i++) {
+    if (ex.every((t, j) => tokenEq(neg[i + j], t, j === 0))) return true
+  }
+  return false
+}
+
+/** The negatives the rules forbid, each with the example it hit. [] when the
+ *  row is missing or malformed (the prompt fallback covers that case). */
+export function forbiddenNegatives(negatives: unknown, value: unknown): Array<{ negative: string; matches: string; group: string }> {
+  if (!Array.isArray(negatives) || !value || typeof value !== 'object' || Array.isArray(value)) return []
+  const v = value as Record<string, unknown>
+  const nn = v.never_negative
+  if (!nn || typeof nn !== 'object' || Array.isArray(nn)) return []
+  const allowed = new Set(
+    (Array.isArray(v.deliberate_exclusions) ? v.deliberate_exclusions : [])
+      .map(e => (e && typeof e === 'object' ? str((e as Record<string, unknown>).term, 80) : null))
+      .filter((t): t is string => !!t)
+      .map(t => tokens(t).join(' ')),
+  )
+  const examples: Array<{ ex: string; toks: string[]; group: string }> = []
+  for (const [group, g] of Object.entries(nn as Record<string, unknown>)) {
+    if (!g || typeof g !== 'object') continue
+    for (const ex of strList((g as Record<string, unknown>).examples, 200)) {
+      const toks = tokens(ex)
+      if (toks.length) examples.push({ ex, toks, group })
+    }
+  }
+  const out: Array<{ negative: string; matches: string; group: string }> = []
+  for (const n of negatives) {
+    if (typeof n !== 'string') continue
+    const nt = tokens(n)
+    if (!nt.length || allowed.has(nt.join(' '))) continue
+    const hit = examples.find(e => containsSeq(nt, e.toks))
+    if (hit) out.push({ negative: n, matches: hit.ex, group: hit.group })
+  }
+  return out
 }
