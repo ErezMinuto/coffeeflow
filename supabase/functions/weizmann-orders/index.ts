@@ -1,0 +1,467 @@
+/**
+ * weizmann-orders — Weizmann Institute orders, from request to shipment.
+ *
+ * Every quote and tax invoice is a REAL MFlow document issued to the one
+ * existing MFlow customer "מכון וייצמן למדע" (WEIZMANN_CONTACT_ID). No MFlow
+ * contact is ever created. The requester lives only in the sale notes.
+ *
+ * Public (the order form; anyone, so every input is re-checked here):
+ *   catalog                         → products + prices (from weizmann_catalog)
+ *   request  {name, phone, email, building, floor, room, items, website}
+ *                                   → stores the order, emails a confirm link
+ *                                     (only @weizmann.ac.il addresses)
+ *   confirm  {token}                → creates the MFlow quotation, emails its PDF
+ *
+ * PO intake (staff, or the Gmail Apps Script with x-po-ingest-secret):
+ *   po_ingest {filename, data(base64 PDF), email_from?, email_subject?}
+ *                                   → stores the PDF, Claude reads it, matches it
+ *
+ * Staff (Clerk token → public.is_staff()):
+ *   assign_po      {po_id, order_id}       → a person settles a PO the matcher could not
+ *   ignore_po      {po_id}
+ *   issue_invoice  {order_id}              → MFlow converts the quote into a tax invoice
+ *   mark_shipped   {order_id, tracking_number, packed_by}
+ *   cancel         {order_id}
+ *   po_file_url    {po_id}                 → short-lived signed URL of the PO PDF
+ *   refresh_catalog                         → re-reads prices/variations from MFlow
+ *
+ * Deploy: in NO_VERIFY_JWT (scripts/deploy-functions.sh); the gates are here.
+ * Docs: docs/weizmann-orders.md
+ */
+
+import { serve }        from "https://deno.land/std@0.168.0/http/server.ts";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.116.0";
+import { createLogger, type Logger } from "../_shared/logger.ts";
+import { isStaff, jwtSub } from "../_shared/role_caller.ts";
+import { constantTimeEqual } from "../_shared/constant_time.ts";
+import { sendOwnerEmail } from "../_shared/email.ts";
+import { claudeBody, claudeHeaders, claudeText } from "../_shared/claude.ts";
+import {
+  type CatalogRow, convertBody, findDoc, matchPo, normalisePoNumber, quoteBody, sellNotes, validateRequest,
+} from "./logic.ts";
+
+const SUPA_URL      = Deno.env.get("SUPABASE_URL") ?? "";
+const SUPA_KEY      = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+const ANTHROPIC_KEY = Deno.env.get("ANTHROPIC_API_KEY") ?? "";
+const INGEST_SECRET = Deno.env.get("WEIZMANN_PO_INGEST_SECRET") ?? "";
+const FORM_URL      = (Deno.env.get("WEIZMANN_FORM_URL") ?? "https://coffeeflow-neon.vercel.app/weizmann").replace(/\/+$/, "");
+const PO_EMAIL      = Deno.env.get("WEIZMANN_PO_EMAIL") ?? "info@minuto.co.il";
+const BUCKET        = "weizmann-po";
+
+const MFLOW_BASE = (Deno.env.get("MFLOW_BASE") ?? "https://my.mflow.co.il").replace(/\/+$/, "");
+const MFLOW_PUB  = Deno.env.get("MFLOW_PUBLIC_KEY") ?? "";
+const MFLOW_SEC  = Deno.env.get("MFLOW_SECRET_KEY") ?? "";
+
+const CORS = {
+  "Access-Control-Allow-Origin":  "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
+
+const PUBLIC_ACTIONS = new Set(["catalog", "request", "confirm"]);
+const STAFF_ACTIONS  = new Set(["po_ingest", "assign_po", "ignore_po", "issue_invoice", "mark_shipped", "cancel", "po_file_url", "refresh_catalog"]);
+
+// ── MFlow: 30 req/min with a penalty cooldown, so keep a 2.2 s gap ──────────
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+let lastCall = 0;
+async function mflow(path: string, opts: { method?: string; body?: unknown } = {}): Promise<{ status: number; ok: boolean; data: any }> {
+  if (!MFLOW_PUB || !MFLOW_SEC) return { status: 0, ok: false, data: { message: "MFlow keys are not set" } };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const gap = lastCall + 2200 - Date.now();
+    if (gap > 0) await sleep(gap);
+    lastCall = Date.now();
+    const res = await fetch(`${MFLOW_BASE}${path}`, {
+      method: opts.method ?? "GET",
+      headers: {
+        "x-mflow-public-key": MFLOW_PUB, "x-mflow-secret-key": MFLOW_SEC,
+        "Content-Type": "application/json", "Accept": "application/json",
+      },
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    const text = await res.text();
+    let data: any;
+    try { data = JSON.parse(text); } catch { data = { _raw: text.slice(0, 600) }; }
+    // A 429 on a WRITE is retried only because MFlow rejects it before acting.
+    if (res.status === 429 && attempt < 2) { await sleep(8000); continue; }
+    return { status: res.status, ok: res.ok && data?.success !== false, data };
+  }
+  return { status: 429, ok: false, data: { message: "rate limited" } };
+}
+const mflowError = (r: { status: number; data: any }) =>
+  `MFlow ${r.status}: ${String(r.data?.message ?? r.data?._raw ?? "").slice(0, 300)}${r.data?.errors ? " " + JSON.stringify(r.data.errors).slice(0, 300) : ""}`;
+
+// ── small helpers ───────────────────────────────────────────────────────────
+const esc = (s: unknown) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const shekel = (n: number) => `₪${Number(n).toLocaleString("he-IL", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as BufferSource));
+  return Array.from(h, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+const randomToken = () => Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
+function fromBase64(b64: string): Uint8Array | null {
+  try { const bin = atob(b64); const out = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }
+  catch { return null; }
+}
+const emailShell = (inner: string) =>
+  `<div dir="rtl" style="font-family:Arial,sans-serif;font-size:15px;line-height:1.6;color:#1b2328;max-width:560px">${inner}<p style="color:#5d6b73;font-size:13px">מינוטו קפה בית קלייה ספיישלטי · אחד העם 22, רחובות</p></div>`;
+const button = (href: string, label: string) =>
+  `<p><a href="${esc(href)}" style="display:inline-block;background:#0f6b5c;color:#fff;text-decoration:none;padding:10px 18px;border-radius:8px">${esc(label)}</a></p>`;
+
+// deno-lint-ignore no-explicit-any
+type Supa = any;
+
+async function loadCatalog(supabase: Supa): Promise<CatalogRow[]> {
+  const { data, error } = await supabase.from("weizmann_catalog").select("*").order("sort");
+  if (error) throw new Error(`catalog: ${error.message}`);
+  return (data ?? []) as CatalogRow[];
+}
+
+// ── public: catalog ─────────────────────────────────────────────────────────
+async function handleCatalog(supabase: Supa) {
+  const rows = (await loadCatalog(supabase)).filter((r) => r.active && r.variations.some((v) => v.price_inc_tax > 0));
+  return json({
+    ok: true,
+    products: rows.map((r) => ({ product_id: r.product_id, name: r.name, variations: r.variations.filter((v) => v.price_inc_tax > 0) })),
+  });
+}
+
+// ── public: request ─────────────────────────────────────────────────────────
+async function handleRequest(supabase: Supa, log: Logger, body: Record<string, unknown>) {
+  if (typeof body.website === "string" && body.website.trim()) {   // honeypot: bots fill every field
+    log.warn("request.honeypot", "honeypot filled; dropped");
+    return json({ ok: true });
+  }
+  const v = validateRequest(body, await loadCatalog(supabase));
+  if (!v.ok) return json({ ok: false, error: "invalid", fields: v.errors }, 400);
+  const o = v.value;
+
+  const dayAgo  = new Date(Date.now() - 86_400_000).toISOString();
+  const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
+  const [{ count: mine }, { count: all }] = await Promise.all([
+    supabase.from("weizmann_orders").select("id", { count: "exact", head: true }).ilike("requester_email", o.requester_email).gte("created_at", dayAgo),
+    supabase.from("weizmann_orders").select("id", { count: "exact", head: true }).gte("created_at", hourAgo),
+  ]);
+  if ((mine ?? 0) >= 5 || (all ?? 0) >= 60) {
+    log.warn("request.rate_limited", "too many requests", { mine, all });
+    return json({ ok: false, error: "rate_limited" }, 429);
+  }
+
+  const token = randomToken();
+  const { data: row, error } = await supabase.from("weizmann_orders").insert({
+    ...o,
+    confirm_token_hash: await sha256Hex(new TextEncoder().encode(token)),
+    confirm_expires_at: new Date(Date.now() + 48 * 3_600_000).toISOString(),
+  }).select("id").single();
+  if (error) throw new Error(`insert order: ${error.message}`);
+
+  const link = `${FORM_URL}?confirm=${token}`;
+  const lines = o.items.map((i) => `<li>${esc(i.name)}${i.variation_name ? ` · ${esc(i.variation_name)}` : ""} × ${i.qty}</li>`).join("");
+  const sent = await sendOwnerEmail({
+    to: o.requester_email,
+    fromName: "מינוטו קפה",
+    subject: "אישור הבקשה להצעת מחיר ממינוטו קפה",
+    html: emailShell(
+      `<p>שלום ${esc(o.requester_name)},</p><p>קיבלנו בקשה להצעת מחיר:</p><ul>${lines}</ul>` +
+      `<p>סה״כ ${shekel(o.total)}${o.shipping ? ` (כולל ${shekel(o.shipping)} דמי משלוח)` : ""}.</p>` +
+      `<p>כדי שנפיק את הצעת המחיר, יש לאשר את הבקשה:</p>${button(link, "אישור הבקשה")}` +
+      `<p style="color:#5d6b73;font-size:13px">הקישור בתוקף ל־48 שעות. אם הבקשה לא נשלחה ממך, אפשר להתעלם מההודעה.</p>`,
+    ),
+  });
+  log.info("request.stored", "order stored, confirm email sent", { order_id: row.id, items: o.items.length, total: o.total, email: sent });
+  if (!sent.startsWith("sent")) return json({ ok: false, error: "email_failed" }, 502);
+  return json({ ok: true });
+}
+
+// ── public: confirm → MFlow quotation ───────────────────────────────────────
+async function handleConfirm(supabase: Supa, log: Logger, body: Record<string, unknown>) {
+  const token = typeof body.token === "string" ? body.token.trim() : "";
+  if (!/^[0-9a-f]{64}$/.test(token)) return json({ ok: false, error: "bad_token" }, 400);
+  const hash = await sha256Hex(new TextEncoder().encode(token));
+
+  const { data: existing } = await supabase.from("weizmann_orders")
+    .select("id,status,confirm_expires_at,quote_doc_no").eq("confirm_token_hash", hash).maybeSingle();
+  if (!existing) return json({ ok: false, error: "bad_token" }, 404);
+  if (existing.status !== "pending_confirm") {
+    // A second click (mail scanners pre-open links too) is not an error.
+    return json({ ok: true, already: true, status: existing.status, quote_no: existing.quote_doc_no });
+  }
+  if (new Date(existing.confirm_expires_at).getTime() < Date.now()) return json({ ok: false, error: "expired" }, 410);
+
+  // Claim: only one caller moves pending_confirm → creating_quote.
+  const { data: o } = await supabase.from("weizmann_orders")
+    .update({ status: "creating_quote", confirmed_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+    .eq("id", existing.id).eq("status", "pending_confirm").select("*").maybeSingle();
+  if (!o) return json({ ok: true, already: true });
+
+  const r = await mflow("/api/v3/sells/create", { method: "POST", body: quoteBody(o, await loadCatalog(supabase), new Date()) });
+  const sell = r.data?.data;
+  if (!r.ok || !sell?.id) {
+    const err = mflowError(r);
+    await supabase.from("weizmann_orders").update({ status: "failed", last_error: err, updated_at: new Date().toISOString() }).eq("id", o.id);
+    log.error("quote.mflow_failed", "MFlow refused the quotation", { order_id: o.id, status: r.status });
+    await sendOwnerEmail({ subject: "Weizmann order: MFlow quotation failed", html: `<p>Order ${esc(o.id)} (${esc(o.requester_name)}, ${shekel(o.total)}).</p><pre>${esc(err)}</pre>` });
+    return json({ ok: false, error: "quote_failed" }, 502);
+  }
+  const doc = findDoc(sell, "quotation");
+  await supabase.from("weizmann_orders").update({
+    status: "quote_sent", mflow_sell_id: sell.id, quote_doc_no: doc?.no ?? null, quote_doc_url: doc?.url ?? null,
+    quote_sent_at: new Date().toISOString(), confirm_token_hash: null, updated_at: new Date().toISOString(), last_error: null,
+  }).eq("id", o.id);
+
+  const sent = await sendOwnerEmail({
+    to: o.requester_email,
+    fromName: "מינוטו קפה",
+    subject: `הצעת מחיר ממינוטו קפה${doc?.no ? ` מספר ${doc.no}` : ""}`,
+    html: emailShell(
+      `<p>שלום ${esc(o.requester_name)},</p><p>הצעת המחיר מוכנה, על סך ${shekel(o.total)}.</p>` +
+      (doc?.url ? button(doc.url, "להצעת המחיר (PDF)") : "") +
+      `<p>לאחר הפקת הזמנת רכש, יש להעביר אותה לכתובת ${esc(PO_EMAIL)}. המשלוח יגיע לבניין ${esc(o.building)}, קומה ${esc(o.floor)}, חדר ${esc(o.room)}.</p>`,
+    ),
+  });
+  log.info("quote.created", "MFlow quotation created", { order_id: o.id, sell_id: sell.id, doc_no: doc?.no, has_url: !!doc?.url, email: sent });
+  return json({ ok: true, quote_no: doc?.no ?? null });
+}
+
+// ── PO intake ───────────────────────────────────────────────────────────────
+const PO_PROMPT = `This is a purchase order (הזמנת רכש) that the Weizmann Institute of Science sent to Minuto Café, a coffee roastery. Answer with ONE JSON object and nothing else:
+{
+  "po_number":      the purchase-order number (מספר הזמנה / הזמנת רכש / PO No.), digits only, or null,
+  "total":          the order's grand total including VAT, a number, or null,
+  "requester_name": the person who requested or will receive the goods (מזמין / איש קשר / Requester / Deliver to), or null
+}
+If a value is not printed or you cannot read it, use null. Never guess.`;
+
+async function readPo(b64: string): Promise<{ po_number: string | null; total: number | null; requester_name: string | null; raw: string }> {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: claudeHeaders(ANTHROPIC_KEY),
+    body: JSON.stringify(claudeBody({
+      messages: [{ role: "user", content: [
+        { type: "document", source: { type: "base64", media_type: "application/pdf", data: b64 } },
+        { type: "text", text: PO_PROMPT },
+      ] }],
+      effort: "low",
+    })),
+  });
+  const j = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(`Claude ${res.status}: ${j?.error?.message ?? "no body"}`);
+  const raw = claudeText(j);
+  let v: Record<string, unknown> = {};
+  try { v = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1)); } catch { /* left empty */ }
+  const total = typeof v.total === "number" ? v.total : Number(String(v.total ?? "").replace(/[^\d.]/g, "")) || null;
+  const name = typeof v.requester_name === "string" && v.requester_name.trim() ? v.requester_name.trim().slice(0, 120) : null;
+  return { po_number: normalisePoNumber(v.po_number), total, requester_name: name, raw: raw.slice(0, 2000) };
+}
+
+async function handlePoIngest(supabase: Supa, log: Logger, body: Record<string, unknown>, source: "upload" | "email") {
+  const bytes = typeof body.data === "string" ? fromBase64(body.data) : null;
+  if (!bytes || bytes.length < 5 || bytes.length > 10 * 1024 * 1024) return json({ ok: false, error: "need a PDF up to 10 MB" }, 400);
+  if (!(bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46)) return json({ ok: false, error: "not a PDF" }, 400);
+
+  const sha = await sha256Hex(bytes);
+  const { data: dup } = await supabase.from("weizmann_pos").select("id,status,order_id").eq("file_sha256", sha).maybeSingle();
+  if (dup) return json({ ok: true, duplicate: true, po: dup });
+
+  const path = `${new Date().toISOString().slice(0, 7)}/${sha.slice(0, 16)}.pdf`;
+  const up = await supabase.storage.from(BUCKET).upload(path, bytes, { contentType: "application/pdf", upsert: true });
+  if (up.error) throw new Error(`storage: ${up.error.message}`);
+
+  let fields = { po_number: null as string | null, total: null as number | null, requester_name: null as string | null, raw: "" };
+  let extractError: string | null = null;
+  try { fields = await readPo(body.data as string); }
+  catch (e) { extractError = e instanceof Error ? e.message : String(e); log.error("po.extract_failed", "Claude could not read the PO", {}, e); }
+
+  const { data: open } = await supabase.from("weizmann_orders").select("id,requester_name,total").eq("status", "quote_sent");
+  const m = matchPo(fields, (open ?? []).map((o: any) => ({ id: o.id, requester_name: o.requester_name, total: Number(o.total) })));
+
+  // A PO number already used on another order is never matched again.
+  let notes = m.notes;
+  let orderId = m.order_id;
+  if (orderId && fields.po_number) {
+    const { data: used } = await supabase.from("weizmann_orders").select("id").eq("po_number", fields.po_number).maybeSingle();
+    if (used) { orderId = null; notes = ["מספר הזמנת הרכש כבר שויך להזמנה אחרת"]; }
+  }
+
+  const { data: po, error } = await supabase.from("weizmann_pos").insert({
+    source, email_from: typeof body.email_from === "string" ? body.email_from.slice(0, 200) : null,
+    email_subject: typeof body.email_subject === "string" ? body.email_subject.slice(0, 300) : null,
+    file_path: path, file_sha256: sha, po_number: fields.po_number, po_total: fields.total, requester_name: fields.requester_name,
+    extraction: { raw: fields.raw, error: extractError, candidates: m.candidates },
+    status: orderId ? "matched" : "needs_review", order_id: orderId, match_notes: notes.join(" · ") || null,
+  }).select("id,status,order_id,match_notes").single();
+  if (error) throw new Error(`insert po: ${error.message}`);
+
+  if (orderId) await attachPo(supabase, orderId, po.id, fields.po_number!);
+  log.info("po.ingested", orderId ? "PO matched to an open quote" : "PO needs review", { po_id: po.id, source, matched: !!orderId, candidates: m.candidates.length });
+  return json({ ok: true, po });
+}
+
+async function attachPo(supabase: Supa, orderId: string, poId: string, poNumber: string): Promise<boolean> {
+  const { data } = await supabase.from("weizmann_orders")
+    .update({ status: "po_received", po_number: poNumber, po_id: poId, po_received_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+    .eq("id", orderId).eq("status", "quote_sent").select("id").maybeSingle();
+  return !!data;
+}
+
+async function handleAssignPo(supabase: Supa, log: Logger, body: Record<string, unknown>) {
+  const poId = String(body.po_id ?? ""); const orderId = String(body.order_id ?? "");
+  const poNumber = normalisePoNumber(body.po_number);
+  const { data: po } = await supabase.from("weizmann_pos").select("*").eq("id", poId).maybeSingle();
+  if (!po || po.status === "matched") return json({ ok: false, error: "PO not found or already matched" }, 409);
+  const number = poNumber ?? po.po_number;
+  if (!number) return json({ ok: false, error: "need the PO number" }, 400);
+  const { data: used } = await supabase.from("weizmann_orders").select("id").eq("po_number", number).maybeSingle();
+  if (used) return json({ ok: false, error: "PO number already used on another order" }, 409);
+  if (!(await attachPo(supabase, orderId, poId, number))) return json({ ok: false, error: "order is not waiting for a PO" }, 409);
+  await supabase.from("weizmann_pos").update({ status: "matched", order_id: orderId, po_number: number }).eq("id", poId);
+  log.info("po.assigned", "PO assigned by staff", { po_id: poId, order_id: orderId });
+  return json({ ok: true });
+}
+
+// ── staff: tax invoice ──────────────────────────────────────────────────────
+async function handleIssueInvoice(supabase: Supa, log: Logger, body: Record<string, unknown>, userId: string) {
+  const id = String(body.order_id ?? "");
+  const { data: o } = await supabase.from("weizmann_orders")
+    .update({ status: "invoicing", updated_at: new Date().toISOString() })
+    .eq("id", id).eq("status", "po_received").select("*").maybeSingle();
+  if (!o) return json({ ok: false, error: "order is not ready to invoice" }, 409);
+  const back = async (err: string) => {
+    // Safe to retry: MFlow refuses a second tax invoice on the same sale.
+    await supabase.from("weizmann_orders").update({ status: "po_received", last_error: err, updated_at: new Date().toISOString() }).eq("id", id);
+    log.error("invoice.failed", "tax invoice not issued", { order_id: id });
+    return json({ ok: false, error: err }, 502);
+  };
+
+  const view = await mflow(`/api/v3/sells/view/${o.mflow_sell_id}`);
+  const sell = view.data?.data?.sell ?? view.data?.data;
+  if (!view.ok || !sell?.id) return back(mflowError(view));
+  if (Math.abs(Number(sell.final_total) - Number(o.total)) >= 0.01) return back(`MFlow total ${sell.final_total} ≠ order total ${o.total}; check the quote in MFlow`);
+
+  const conv = await mflow(`/api/v3/sells/update/${o.mflow_sell_id}`, { method: "PUT", body: convertBody(sell, sellNotes(o, o.po_number), new Date()) });
+  if (!conv.ok) return back(mflowError(conv));
+
+  const after = await mflow(`/api/v3/sells/view/${o.mflow_sell_id}`);
+  const doc = findDoc(after.data?.data?.sell ?? after.data?.data ?? {}, "tax_invoice");
+  await supabase.from("weizmann_orders").update({
+    status: "invoiced", invoice_doc_no: doc?.no ?? null, invoice_doc_url: doc?.url ?? null,
+    invoiced_at: new Date().toISOString(), invoiced_by: userId, last_error: null, updated_at: new Date().toISOString(),
+  }).eq("id", id);
+
+  const sent = await sendOwnerEmail({
+    to: o.requester_email,
+    fromName: "מינוטו קפה",
+    subject: `חשבונית מס ממינוטו קפה${doc?.no ? ` מספר ${doc.no}` : ""} · הזמנת רכש ${o.po_number}`,
+    html: emailShell(
+      `<p>שלום ${esc(o.requester_name)},</p><p>מצורפת חשבונית המס עבור הזמנת רכש ${esc(o.po_number)}, על סך ${shekel(o.total)}.</p>` +
+      (doc?.url ? button(doc.url, "לחשבונית המס (PDF)") : "") + `<p>ההזמנה בדרך לאריזה ונעדכן כשתצא למשלוח.</p>`,
+    ),
+  });
+  log.info("invoice.issued", "MFlow tax invoice issued", { order_id: id, doc_no: doc?.no, has_url: !!doc?.url, email: sent });
+  return json({ ok: true, invoice_no: doc?.no ?? null, invoice_url: doc?.url ?? null, email: sent });
+}
+
+async function handleMarkShipped(supabase: Supa, log: Logger, body: Record<string, unknown>, userId: string) {
+  const tracking = typeof body.tracking_number === "string" ? body.tracking_number.trim().slice(0, 60) : "";
+  const packedBy = typeof body.packed_by === "string" ? body.packed_by.trim().slice(0, 80) : "";
+  if (!tracking) return json({ ok: false, error: "need a tracking number" }, 400);
+  if (!packedBy) return json({ ok: false, error: "need the packer's name" }, 400);
+  const { data } = await supabase.from("weizmann_orders").update({
+    status: "shipped", tracking_number: tracking, packed_by: packedBy, packed_by_user_id: userId,
+    shipped_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+  }).eq("id", String(body.order_id ?? "")).eq("status", "invoiced").select("id").maybeSingle();
+  if (!data) return json({ ok: false, error: "order is not invoiced yet" }, 409);
+  log.info("order.shipped", "packed and shipped", { order_id: data.id });
+  return json({ ok: true });
+}
+
+async function handleCancel(supabase: Supa, log: Logger, body: Record<string, unknown>) {
+  const { data } = await supabase.from("weizmann_orders").update({ status: "cancelled", confirm_token_hash: null, updated_at: new Date().toISOString() })
+    .eq("id", String(body.order_id ?? "")).in("status", ["pending_confirm", "quote_sent", "po_received", "failed"]).select("id,mflow_sell_id").maybeSingle();
+  if (!data) return json({ ok: false, error: "this order can no longer be cancelled here" }, 409);
+  log.info("order.cancelled", "order cancelled", { order_id: data.id, had_quote: !!data.mflow_sell_id });
+  // The MFlow quotation, if any, stays in MFlow; close it there if needed.
+  return json({ ok: true, mflow_quote_left_open: !!data.mflow_sell_id });
+}
+
+async function handlePoFileUrl(supabase: Supa, body: Record<string, unknown>) {
+  const { data: po } = await supabase.from("weizmann_pos").select("file_path").eq("id", String(body.po_id ?? "")).maybeSingle();
+  if (!po) return json({ ok: false, error: "not found" }, 404);
+  const { data, error } = await supabase.storage.from(BUCKET).createSignedUrl(po.file_path, 300);
+  if (error) throw new Error(error.message);
+  return json({ ok: true, url: data.signedUrl });
+}
+
+async function handleRefreshCatalog(supabase: Supa, log: Logger) {
+  const rows = await loadCatalog(supabase);
+  const results: Record<string, string> = {};
+  for (const row of rows.filter((r) => r.active)) {
+    const r = await mflow(`/api/v3/products/view/${row.product_id}`);
+    const p = r.data?.data?.product ?? r.data?.data;
+    if (!r.ok || !p) { results[row.product_id] = mflowError(r); continue; }
+    const price = (x: any) => Number(x?.sell_price?.price_inc_tax ?? x?.price_inc_tax ?? 0);
+    const variations = p.type === "variable"
+      ? (p.variations ?? []).filter((v: any) => !v.is_inactive && !v.deleted_at).map((v: any) => ({ variation_id: Number(v.id), name: String(v.name ?? ""), price_inc_tax: price(v) }))
+      : [{ variation_id: null, name: "", price_inc_tax: price(p.variations?.[0] ?? p) }];
+    await supabase.from("weizmann_catalog").update({
+      product_type: p.type, unit_id: p.unit_id ?? null, variations,
+      active: !p.is_inactive && !p.not_for_selling ? row.active : false, prices_refreshed_at: new Date().toISOString(),
+    }).eq("product_id", row.product_id);
+    results[row.product_id] = `${variations.length} variations`;
+  }
+  log.info("catalog.refreshed", "prices re-read from MFlow", { products: Object.keys(results).length });
+  return json({ ok: true, results });
+}
+
+// ── router ──────────────────────────────────────────────────────────────────
+serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { status: 200, headers: CORS });
+  if (req.method !== "POST")    return json({ ok: false, error: "POST only" }, 405);
+
+  let body: Record<string, unknown>;
+  try { body = await req.json(); } catch { return json({ ok: false, error: "Invalid JSON body" }, 400); }
+  const action = String(body.action ?? "");
+  if (!PUBLIC_ACTIONS.has(action) && !STAFF_ACTIONS.has(action)) return json({ ok: false, error: `Unknown action "${action}"` }, 400);
+
+  // Who is calling. Public actions need nobody; the Apps Script proves itself
+  // with the shared secret; everything else needs a staff token.
+  let userId: string | null = null;
+  let viaScript = false;
+  if (!PUBLIC_ACTIONS.has(action)) {
+    const secret = req.headers.get("x-po-ingest-secret") ?? "";
+    viaScript = action === "po_ingest" && !!INGEST_SECRET && !!secret && constantTimeEqual(secret, INGEST_SECRET);
+    if (!viaScript) {
+      if (!(await isStaff(req))) return json({ ok: false, error: "unauthorised" }, 401);
+      const token = (req.headers.get("authorization") ?? "").match(/^Bearer\s+(.+)$/i)?.[1]?.trim() ?? "";
+      userId = jwtSub(token);
+      if (!userId && action !== "refresh_catalog") return json({ ok: false, error: "sign in as a person to do this" }, 403);
+    }
+  }
+
+  const log = createLogger("weizmann-orders");
+  const supabase = createClient(SUPA_URL, SUPA_KEY);
+  try {
+    let res: Response;
+    switch (action) {
+      case "catalog":         res = await handleCatalog(supabase); break;
+      case "request":         res = await handleRequest(supabase, log, body); break;
+      case "confirm":         res = await handleConfirm(supabase, log, body); break;
+      case "po_ingest":       res = await handlePoIngest(supabase, log, body, viaScript ? "email" : "upload"); break;
+      case "assign_po":       res = await handleAssignPo(supabase, log, body); break;
+      case "ignore_po":       await supabase.from("weizmann_pos").update({ status: "ignored" }).eq("id", String(body.po_id ?? "")).neq("status", "matched");
+                              res = json({ ok: true }); break;
+      case "issue_invoice":   res = await handleIssueInvoice(supabase, log, body, userId!); break;
+      case "mark_shipped":    res = await handleMarkShipped(supabase, log, body, userId!); break;
+      case "cancel":          res = await handleCancel(supabase, log, body); break;
+      case "po_file_url":     res = await handlePoFileUrl(supabase, body); break;
+      default:                res = await handleRefreshCatalog(supabase, log);
+    }
+    await log.finish(res.status < 400 ? "success" : "error", { action, status: res.status });
+    return res;
+  } catch (e) {
+    log.error("unhandled", "weizmann-orders failed", { action }, e);
+    await log.finish("error", { action });
+    return json({ ok: false, error: e instanceof Error ? e.message : String(e), run_id: log.runId }, 500);
+  }
+});

@@ -3,7 +3,7 @@ import { NavLink, useLocation } from 'react-router-dom';
 import { UserButton, useUser } from '@clerk/clerk-react';
 import {
   LayoutGrid, Sprout, Flame, Coffee, Package, ListChecks, CalendarDays,
-  Clock, Car, Receipt, Settings, ClipboardPen, Menu, X, SquareCheckBig,
+  Clock, Car, Receipt, Settings, ClipboardPen, Menu, X, SquareCheckBig, FlaskConical,
 } from 'lucide-react';
 import { useApp } from '../../lib/context';
 
@@ -27,6 +27,7 @@ const allNavGroups = [
     { path: '/attendance',  icon: Clock,        label: 'נוכחות',         scheduleOnly: true },
     { path: '/vehicle-log', icon: Car,          label: 'יומן רכב',       adminOnly:    true },
     { path: '/invoices',    icon: Receipt,      label: 'חשבוניות ספקים' },
+    { path: '/weizmann-orders', icon: FlaskConical, label: 'הזמנות מכון ויצמן' },
   ] },
   { items: [
     { path: '/settings', icon: Settings, label: 'הגדרות', adminOnly: true },

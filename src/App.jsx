@@ -21,6 +21,8 @@ import RoastChecklist          from './components/checklist/RoastChecklist';
 import VehicleLog              from './components/vehicle/VehicleLog';
 import TeamTasks               from './components/teamtasks/TeamTasks';
 import SupplierInvoices        from './components/invoices/SupplierInvoices';
+import WeizmannOrders          from './components/weizmann/WeizmannOrders';
+import WeizmannOrderForm       from './components/weizmann/WeizmannOrderForm';
 
 // ── Inner content (rendered only when signed in) ──────────────────────────────
 
@@ -104,6 +106,7 @@ function AppContent() {
               <Route path="/vehicle-log"  element={<AdminRoute><VehicleLog /></AdminRoute>} />
               <Route path="/team-tasks"   element={<TeamTasksRoute><TeamTasks /></TeamTasksRoute>} />
               <Route path="/invoices"   element={<SupplierInvoices />} />
+              <Route path="/weizmann-orders" element={<WeizmannOrders />} />
 
               <Route path="/settings"          element={<AdminRoute><Settings /></AdminRoute>} />
               <Route path="/checklist"        element={<RoastChecklist />} />
@@ -125,6 +128,10 @@ function AppContent() {
 
 export default function App() {
   const { isLoaded, isSignedIn } = useUser();
+
+  // The Weizmann order form is public: institute staff have no CoffeeFlow login.
+  const path = window.location.pathname.replace(/\/+$/, '');
+  if (path === '/weizmann') return <WeizmannOrderForm />;
 
   if (!isLoaded) {
     return (

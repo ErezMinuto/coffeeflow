@@ -1,0 +1,208 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { supabase } from '../../lib/supabase';
+import './weizmann.css';
+
+// Public order form for Weizmann Institute staff (no sign-in).
+// Rendered by App.jsx for /weizmann before the Clerk gate. The edge function
+// re-checks everything: prices come from the server, never from this page.
+
+const SHIPPING_FEE = 30;
+const FREE_SHIPPING_FROM = 300;
+const shekel = (n) => `₪${Number(n).toLocaleString('he-IL', { maximumFractionDigits: 2 })}`;
+// "330 גר - לא לטחון, יש לי מטחנה - פולים שלמים" → "לא לטחון, יש לי מטחנה - פולים שלמים"
+const grindLabel = (name) => String(name || '').replace(/^\s*\d+\s*גר(ם)?\s*-\s*/, '');
+
+const FIELD_ERRORS = {
+  name: 'יש למלא שם מלא',
+  phone: 'יש למלא מספר נייד תקין (05X)',
+  email: 'יש להזין כתובת מייל של מכון ויצמן (‎@weizmann.ac.il)',
+  building: 'יש למלא בניין',
+  floor: 'יש למלא קומה',
+  room: 'יש למלא חדר',
+  items: 'יש לבחור לפחות מוצר אחד',
+};
+
+function Confirm({ token }) {
+  const [state, setState] = useState({ phase: 'working' });
+  useEffect(() => {
+    let alive = true;
+    supabase.functions.invoke('weizmann-orders', { body: { action: 'confirm', token } })
+      .then(({ data, error }) => {
+        if (!alive) return;
+        if (data?.ok) setState({ phase: 'done', quote: data.quote_no, already: data.already });
+        else setState({ phase: 'error', code: data?.error || error?.context?.status || 'error' });
+      });
+    return () => { alive = false; };
+  }, [token]);
+
+  return (
+    <div className="wz-public">
+      <div className="wz-panel">
+        <h1>הזמנת קפה · מינוטו</h1>
+        {state.phase === 'working' && <p>מפיקים את הצעת המחיר…</p>}
+        {state.phase === 'done' && (
+          <>
+            <p className="wz-ok">{state.already ? 'הבקשה כבר אושרה.' : 'הבקשה אושרה.'}</p>
+            <p>הצעת המחיר{state.quote ? ` מספר ${state.quote}` : ''} נשלחה למייל. לאחר הפקת הזמנת רכש, יש להעביר אותה אלינו לפי ההנחיות במייל.</p>
+          </>
+        )}
+        {state.phase === 'error' && (
+          <p className="wz-err">
+            {state.code === 'expired' ? 'תוקף הקישור פג. אפשר לשלוח בקשה חדשה מהטופס.'
+              : state.code === 'bad_token' ? 'הקישור לא תקין. אפשר לשלוח בקשה חדשה מהטופס.'
+              : 'לא הצלחנו להפיק את הצעת המחיר כרגע. קיבלנו התראה ונחזור אליך בהקדם.'}
+          </p>
+        )}
+        <p><a href="/weizmann">לטופס ההזמנה</a></p>
+      </div>
+    </div>
+  );
+}
+
+export default function WeizmannOrderForm() {
+  const token = useMemo(() => new URLSearchParams(window.location.search).get('confirm'), []);
+  const [products, setProducts] = useState(null);
+  const [loadError, setLoadError] = useState(false);
+  const [form, setForm] = useState({ name: '', phone: '', email: '', building: '', floor: '', room: '', website: '' });
+  const [lines, setLines] = useState({});   // product_id → { variation_id, qty }
+  const [errors, setErrors] = useState([]);
+  const [sending, setSending] = useState(false);
+  const [sent, setSent] = useState(false);
+  const [serverError, setServerError] = useState('');
+
+  useEffect(() => {
+    if (token) return;
+    supabase.functions.invoke('weizmann-orders', { body: { action: 'catalog' } }).then(({ data }) => {
+      if (data?.ok) {
+        setProducts(data.products);
+        setLines(Object.fromEntries(data.products.map((p) => [p.product_id, { variation_id: p.variations[0]?.variation_id ?? null, qty: 0 }])));
+      } else setLoadError(true);
+    });
+  }, [token]);
+
+  const chosen = useMemo(() => (products || []).flatMap((p) => {
+    const l = lines[p.product_id];
+    if (!l || !(l.qty > 0)) return [];
+    const v = p.variations.find((x) => x.variation_id === l.variation_id) || p.variations[0];
+    return [{ product_id: p.product_id, variation_id: v.variation_id, qty: l.qty, price: v.price_inc_tax }];
+  }), [products, lines]);
+  const subtotal = chosen.reduce((s, i) => s + i.qty * i.price, 0);
+  const shipping = subtotal > 0 && subtotal < FREE_SHIPPING_FROM ? SHIPPING_FEE : 0;
+
+  if (token) return <Confirm token={token} />;
+
+  const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  const setLine = (id, patch) => setLines((ls) => ({ ...ls, [id]: { ...ls[id], ...patch } }));
+
+  async function submit(e) {
+    e.preventDefault();
+    setServerError('');
+    const local = [];
+    if (form.name.trim().length < 2) local.push('name');
+    const digits = form.phone.replace(/[^\d+]/g, '');
+    const mobile = digits.startsWith('+972') ? '0' + digits.slice(4) : digits.startsWith('972') ? '0' + digits.slice(3) : digits;
+    if (!/^05\d{8}$/.test(mobile)) local.push('phone');
+    if (!/@([a-z0-9-]+\.)*weizmann\.ac\.il$/i.test(form.email.trim())) local.push('email');
+    ['building', 'floor', 'room'].forEach((k) => { if (!form[k].trim()) local.push(k); });
+    if (!chosen.length) local.push('items');
+    setErrors(local);
+    if (local.length) return;
+
+    setSending(true);
+    const { data, error } = await supabase.functions.invoke('weizmann-orders', {
+      body: { action: 'request', ...form, items: chosen.map(({ product_id, variation_id, qty }) => ({ product_id, variation_id, qty })) },
+    });
+    setSending(false);
+    if (data?.ok) { setSent(true); return; }
+    let body = data;
+    if (!body && error?.context?.json) { try { body = await error.context.json(); } catch { /* keep null */ } }
+    if (body?.fields) setErrors(body.fields);
+    else if (body?.error === 'rate_limited') setServerError('נשלחו יותר מדי בקשות מהכתובת הזו היום. אפשר לנסות שוב מחר או לפנות אלינו.');
+    else setServerError('השליחה לא הצליחה. אפשר לנסות שוב בעוד רגע.');
+  }
+
+  if (sent) {
+    return (
+      <div className="wz-public"><div className="wz-panel">
+        <h1>כמעט סיימנו</h1>
+        <p>שלחנו מייל לכתובת <b dir="ltr">{form.email.trim()}</b> עם קישור לאישור הבקשה.</p>
+        <p>אחרי האישור, הצעת המחיר תגיע למייל תוך דקה.</p>
+      </div></div>
+    );
+  }
+
+  const err = (k) => errors.includes(k) && <div className="wz-field-err">{FIELD_ERRORS[k]}</div>;
+
+  return (
+    <div className="wz-public">
+      <form className="wz-panel" onSubmit={submit} noValidate>
+        <h1>הזמנת קפה · מינוטו</h1>
+        <p className="wz-sub">טופס הזמנה לעובדי מכון ויצמן. הצעת המחיר תישלח למייל, ולאחר קבלת הזמנת רכש נשלח את ההזמנה לחדר.</p>
+
+        <fieldset>
+          <legend>פרטי המזמין/ה</legend>
+          <label htmlFor="wz-name">שם מלא</label>
+          <input id="wz-name" value={form.name} onChange={set('name')} autoComplete="name" />
+          {err('name')}
+          <div className="wz-row2">
+            <div>
+              <label htmlFor="wz-phone">טלפון נייד</label>
+              <input id="wz-phone" value={form.phone} onChange={set('phone')} inputMode="tel" dir="ltr" autoComplete="tel" />
+              {err('phone')}
+            </div>
+            <div>
+              <label htmlFor="wz-email">מייל במכון</label>
+              <input id="wz-email" value={form.email} onChange={set('email')} type="email" dir="ltr" autoComplete="email" placeholder="name@weizmann.ac.il" />
+              {err('email')}
+            </div>
+          </div>
+          <div className="wz-row3">
+            <div><label htmlFor="wz-building">בניין</label><input id="wz-building" value={form.building} onChange={set('building')} />{err('building')}</div>
+            <div><label htmlFor="wz-floor">קומה</label><input id="wz-floor" value={form.floor} onChange={set('floor')} />{err('floor')}</div>
+            <div><label htmlFor="wz-room">חדר</label><input id="wz-room" value={form.room} onChange={set('room')} />{err('room')}</div>
+          </div>
+          <input className="wz-hp" tabIndex={-1} autoComplete="off" aria-hidden="true" value={form.website} onChange={set('website')} />
+        </fieldset>
+
+        <fieldset>
+          <legend>מוצרים</legend>
+          {!products && !loadError && <p className="wz-sub">טוען מוצרים…</p>}
+          {loadError && <p className="wz-err">לא הצלחנו לטעון את רשימת המוצרים. אפשר לרענן את הדף.</p>}
+          {products && products.map((p) => {
+            const l = lines[p.product_id] || { qty: 0 };
+            const v = p.variations.find((x) => x.variation_id === l.variation_id) || p.variations[0];
+            return (
+              <div key={p.product_id} className={`wz-prod${l.qty > 0 ? ' on' : ''}`}>
+                <div className="wz-prod-name">
+                  <b>{p.name}</b>
+                  <span>{shekel(v.price_inc_tax)}</span>
+                </div>
+                {p.variations.length > 1 && (
+                  <select aria-label={`סוג טחינה ל${p.name}`} value={l.variation_id ?? ''} onChange={(e) => setLine(p.product_id, { variation_id: Number(e.target.value) })}>
+                    {p.variations.map((x) => <option key={x.variation_id} value={x.variation_id}>{grindLabel(x.name)}</option>)}
+                  </select>
+                )}
+                <div className="wz-qty">
+                  <button type="button" aria-label="פחות" onClick={() => setLine(p.product_id, { qty: Math.max(0, (l.qty || 0) - 1) })}>−</button>
+                  <span aria-live="polite">{l.qty || 0}</span>
+                  <button type="button" aria-label="עוד" onClick={() => setLine(p.product_id, { qty: Math.min(100, (l.qty || 0) + 1) })}>+</button>
+                </div>
+              </div>
+            );
+          })}
+          {err('items')}
+        </fieldset>
+
+        <div className="wz-total">
+          <div><span>סכום ביניים</span><span>{shekel(subtotal)}</span></div>
+          <div><span>משלוח{shipping ? ' (הזמנה מתחת ל־₪300)' : ''}</span><span>{shipping ? shekel(shipping) : 'חינם'}</span></div>
+          <div className="grand"><span>סה״כ כולל מע״מ</span><span>{shekel(subtotal + shipping)}</span></div>
+          {shipping > 0 && <div className="wz-hint">עוד {shekel(FREE_SHIPPING_FROM - subtotal)} והמשלוח חינם</div>}
+        </div>
+
+        {serverError && <p className="wz-err">{serverError}</p>}
+        <button className="wz-submit" type="submit" disabled={sending}>{sending ? 'שולחים…' : 'שליחת בקשה להצעת מחיר'}</button>
+      </form>
+    </div>
+  );
+}
