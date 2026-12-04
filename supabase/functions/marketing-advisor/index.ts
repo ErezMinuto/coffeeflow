@@ -24,6 +24,7 @@ import {
 import { checkBlogProducts } from "../_shared/blog_products.ts";
 import { fetchMinutoCoffeeCatalog } from "../seo-agent/services/cmsApi.ts";
 import { delegateToAgent } from "./delegate.ts";
+import { fetchConversionSetupBlock } from "./conversion_setup.ts";
 import { loadGoogleAdsRules } from "../_shared/google_ads_rules.ts";
 
 const ANTHROPIC_KEY = Deno.env.get("ANTHROPIC_API_KEY") ?? "";
@@ -2535,7 +2536,7 @@ ${capped.map((q, i) =>
 
       // Every feed below already exists in this function — nothing is invented.
       const hist90Start = subtractDays(weekStart, 90);
-      const [metaData, googleOrganic, wooSalesBlock, productsRes, learningsRes, gAdsRes, attribOrdersRes, metaHistRes] = await Promise.all([
+      const [metaData, googleOrganic, wooSalesBlock, productsRes, learningsRes, gAdsRes, attribOrdersRes, metaHistRes, conversionSetupU] = await Promise.all([
         fetchMetaAdData(supabase, weekStart, weekEndU),
         fetchGoogleData(supabase, weekStart, weekEndU),
         fetchWooSales(supabase, weekStart, weekEndU),
@@ -2544,6 +2545,7 @@ ${capped.map((q, i) =>
         supabase.from("google_ads").select("campaign_name, ad_group_name, status, impressions, clicks, conversions").limit(50),
         supabase.from("woo_orders").select("order_date, total, utm_source, utm_medium, utm_campaign").gte("order_date", hist90Start).limit(2000),
         supabase.from("meta_ad_campaigns").select("name, date, spend, conversions, purchases").gte("date", hist90Start).limit(3000),
+        fetchConversionSetupBlock(supabase),
       ]);
 
       // ── Historical attributed performance (last 90d) — meaningful now that
@@ -2584,6 +2586,9 @@ ${capped.map((q, i) =>
         ``,
         `## PAID — Google Ads (recent, recommendation-only)`,
         cap(JSON.stringify(gAdsRes.data ?? []), 3000),
+        ``,
+        `## PAID — Google Ads conversion setup (what Google's conversion numbers count)`,
+        cap(conversionSetupU, 3000),
         ``,
         `## ORGANIC — Google Search Console (week)`,
         cap(JSON.stringify(googleOrganic ?? {}), 3000),
@@ -2734,7 +2739,7 @@ ${dataSection}`;
       // live API call: this runs on every chat turn, and the strategist can pull
       // live Google numbers itself with get_google_campaign_performance.
       const weekEnd2 = addDays(weekStart, 6);
-      const [metaData, topProducts, pastDrafts, recentPosts, googleCampaigns, googleDrafts, brainEmails, coffeeInStock, googleAdsRules] = await Promise.all([
+      const [metaData, topProducts, pastDrafts, recentPosts, googleCampaigns, googleDrafts, brainEmails, coffeeInStock, googleAdsRules, conversionSetupBlock] = await Promise.all([
         fetchMetaAdData(supabase, weekStart, weekEnd2),
         supabase.from("woo_products")
           .select("name, regular_price, total_sales, stock_status")
@@ -2773,6 +2778,8 @@ ${dataSection}`;
         // The owner's keyword/negative rules (ops_profile.google_ads_rules).
         // Never throws: a missing row gives a "ask before excluding" fallback.
         loadGoogleAdsRules(supabase),
+        // Conversion setup (double-counted purchases etc.). Never throws.
+        fetchConversionSetupBlock(supabase),
       ]);
       const metaBlock = buildMetaDataBlock(metaData.metaCurrentAgg, metaData.metaPrevAgg);
 
@@ -2969,6 +2976,9 @@ ${metaBlock.metaCampaignBlock || '  (none reporting)'}
 ## Google Ads — campaigns currently on the account (from the last settings sync)
 ${googleCampaignsBlock}
 These are the CONFIGURATION as last synced, not live performance. For live spend/conversions call get_google_campaign_performance.
+
+## Google Ads — conversion setup (what Google's conversion numbers count)
+${conversionSetupBlock}
 
 ## Top Products by Sales (from WooCommerce)
 ${productsBlock}

@@ -226,6 +226,10 @@ const EXPECTED_FRESH_DATA: Array<{
   // Console went unsynced for 6 months before this check existed.
   { table: 'google_search_console', column: 'synced_at', max_age_hours: 36, required: true, label: 'Google Search Console keywords (SEO agent + strategist)' },
   { table: 'google_ads',            column: 'synced_at', max_age_hours: 36, required: true, label: 'Google Ads performance (advisor + strategist)' },
+  // Settings mode of the same twice-daily run. It had no schedule from
+  // 2026-10-11 to 2026-12-02 and nothing noticed: conversion actions and
+  // campaign settings froze on 2026-10-10.
+  { table: 'google_conversion_actions', column: 'synced_at', max_age_hours: 36, required: false, label: 'Google Ads conversion setup (google-sync settings)' },
   // Google Shopping status per product (google-sync merchant block, same
   // twice-daily run). Not required: only the weekly SEO audit reads it, and it
   // reports a stale sync itself (shopping coverage drops after 3 days).
