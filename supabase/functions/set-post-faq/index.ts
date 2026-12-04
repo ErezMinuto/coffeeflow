@@ -34,6 +34,7 @@ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { isServiceCaller, unauthorized } from '../_shared/service_caller.ts'
 import { beginChange, finishChange, parseChangeContext } from '../_shared/site_change_log.ts'
 import { readPostFaq, siteEnv } from '../_shared/site_io.ts'
+import { firstHealthHit } from '../_shared/health_topics.ts'
 
 const WP_URL          = (Deno.env.get('WOO_URL') ?? 'https://www.minuto.co.il').replace(/\/+$/, '')
 const WP_USERNAME     = Deno.env.get('WP_BLOG_POST_USER_NAME') ?? ''
@@ -120,6 +121,13 @@ serve(async (req) => {
 
   const faq = validateFaq(body.faq)
   // Note: empty faq is allowed — the plugin treats it as an explicit clear.
+
+  // Owner rule: no health content on the blog. Refuse the whole write (not a
+  // silent drop) so whoever approved it sees why. Nothing is written.
+  const health = firstHealthHit(faq.map((p) => p.q))
+  if (health) {
+    return json(422, { error: `refused: the owner does not want health content on the blog ("${health.text}", term: ${health.term}). Remove that question and approve again.`, code: 'health_content', term: health.term, matched: health.text })
+  }
 
   // Back up the FAQ this write replaces. No backup → no write.
   const ctx = parseChangeContext(body.change)

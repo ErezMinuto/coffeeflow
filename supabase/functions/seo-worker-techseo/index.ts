@@ -27,6 +27,7 @@ import {
   markTaskFailed,
 } from '../seo-agent/db.ts'
 import { callClaude, MODEL_TECHSEO, parseClaudeJson } from '../seo-agent/claude.ts'
+import { firstHealthHit, HEALTH_RULE } from '../_shared/health_topics.ts'
 import type { SeoTaskRow, TechnicalSeoBrief } from '../seo-agent/types.ts'
 
 const WP_URL = (Deno.env.get('WOO_URL') ?? 'https://www.minuto.co.il').replace(/\/+$/, '')
@@ -50,6 +51,7 @@ RULES:
 - Brand voice: gender-inclusive (avoid masculine-only 2nd-person verbs like תחזור/תיהנה — use plural or restructure); NO em-dashes (use commas); use "אלו ש..." not "מי ש..."; never disparage other brands, gear, or supermarket coffee — positive framing only.
 - Answers: 1-3 sentences, concrete and useful. Aftertaste = "סיומת" (feminine). Prefer "מתיקות עדינה" over "ממתקת".
 - Questions should target the article's head term naturally (helps the FAQ rank for long-tail variants).
+- ${HEALTH_RULE} Never write a health question, even if the article mentions health (those are dropped before the proposal).
 
 OUTPUT: strict JSON only, no preamble:
 {"faq":[{"q":"...","a":"..."}, ...]}`
@@ -200,6 +202,9 @@ serve(runLogged('seo-worker-techseo', async (req, log) => {
     proposedFaq = (Array.isArray(parsed?.faq) ? parsed.faq : [])
       .map(p => ({ q: typeof p.q === 'string' ? p.q.trim() : '', a: typeof p.a === 'string' ? p.a.trim() : '' }))
       .filter(p => p.q && p.a)
+      // Owner rule: no health content on the blog. Drop any health Q&A here,
+      // so it never reaches the approvals inbox (set-post-faq refuses it too).
+      .filter(p => !firstHealthHit([p.q]))
   } catch (e: any) {
     const permanent = task.attempts >= task.max_attempts
     await safeMarkFailed(supabase, task, `FAQ authoring failed: ${e?.message ?? e}`, permanent)

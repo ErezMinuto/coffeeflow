@@ -1,6 +1,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { isServiceCaller, unauthorized } from '../_shared/service_caller.ts'
 import { marked } from 'https://esm.sh/marked@12.0.0'
+import { firstHealthHit, htmlHeadings } from '../_shared/health_topics.ts'
 
 // Push an AI-drafted blog post to WordPress as a DRAFT (status='draft').
 // Manual publish stays the approval gate — owner reviews in WP admin,
@@ -116,6 +117,25 @@ serve(async (req) => {
   const auth     = 'Basic ' + btoa(`${WP_USERNAME}:${WP_APP_PASSWORD}`)
   const warnings: string[] = []
 
+  // ── Convert markdown → HTML for WP `content` field ────────────────────
+  // WP doesn't render markdown natively (without a plugin). marked is
+  // small, well-tested, GFM-friendly, handles Hebrew RTL correctly
+  // because it's just plain HTML conversion — direction is set by the
+  // theme's existing RTL CSS.
+  const contentHtml = marked.parse(body.content_markdown, { async: false }) as string
+
+  // ── Owner rule: no health content on the blog ─────────────────────────
+  // The last gate before WordPress. The planners and the writer's prompt
+  // already keep health topics out; this refuses anything that slips through
+  // with a title, slug, excerpt or heading about health. It runs before the
+  // featured image upload, so a refusal leaves nothing behind in WordPress.
+  const slugWords = (() => { try { return decodeURIComponent(body.slug ?? '') } catch { return body.slug ?? '' } })().replace(/-/g, ' ')
+  const health = firstHealthHit([body.title, slugWords, body.excerpt, ...htmlHeadings(contentHtml)])
+  if (health) {
+    console.warn(`[blog-publish] refused: health content ("${health.text}", term: ${health.term})`)
+    return jsonResponse({ error: `refused: the owner does not want health content on the blog ("${health.text}", term: ${health.term}). Remove that section and send it again.`, code: 'health_content', term: health.term, matched: health.text }, 422, corsHeaders)
+  }
+
   // ── Optional: upload featured image to /wp/v2/media ───────────────────
   // WP REST requires the image be uploaded as a media object FIRST and
   // referenced by its numeric ID on the post. We fetch the URL the
@@ -131,13 +151,6 @@ serve(async (req) => {
       console.warn(`[blog-publish] featured image upload failed: ${e?.message ?? e}`)
     }
   }
-
-  // ── Convert markdown → HTML for WP `content` field ────────────────────
-  // WP doesn't render markdown natively (without a plugin). marked is
-  // small, well-tested, GFM-friendly, handles Hebrew RTL correctly
-  // because it's just plain HTML conversion — direction is set by the
-  // theme's existing RTL CSS.
-  const contentHtml = marked.parse(body.content_markdown, { async: false }) as string
 
   // ── Create the post ───────────────────────────────────────────────────
   const postBody: Record<string, unknown> = {

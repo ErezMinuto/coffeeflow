@@ -128,8 +128,12 @@ export async function collectPostFollowback(
       else if (fb.meta_impressions == null)    fb.status_note = 'published live, but meta-sync has not yet ingested engagement metrics for this post_id'
 
     } else if (t.task_type === 'dynamic_experiment') {
+      // closed_as: a record closed without a decision (organic-orchestrator,
+      // health-watchdog, or the 2026-12-02 cleanup). Not an approval.
       fb.status_note = t.status === 'completed'
-        ? (result.approved_via_ui_at || result.approved_via_chat_at ? 'admin approved' : 'completed without explicit approval audit trail')
+        ? (result.approved_via_ui_at || result.approved_via_chat_at ? 'admin approved'
+          : result.closed_as ? `closed as ${result.closed_as} (no admin decision; nothing was executed)`
+          : 'completed without explicit approval audit trail')
         : `status=${t.status}${t.error_msg ? ' | error: ' + t.error_msg.slice(0, 100) : ''}`
     }
 

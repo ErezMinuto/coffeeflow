@@ -15,10 +15,13 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { forbidden, hasRole } from "../_shared/role_caller.ts";
 import { callClaude, MODEL_CAMPAIGN, MODEL_CAMPAIGN_CHEAP } from "../seo-agent/claude.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.116.0";
+import { recordSentBatch, type SentRow } from "./sent_events.ts";
+import { dropBlocked, loadBlockedEmails } from "./contact_blocklist.ts";
 import { buildCampaignHtml, decodeDesign, DEFAULT_STYLE, isSpecialEdition, shortProductName, type EmailParams } from "./email_template.ts";
 import { generateSceneImage } from "./scene_image.ts";
 import { designBanner } from "./email_banner.ts";
 import { resolveCoffee } from "./resolve_products.ts";
+import { syncedOptedIn } from "./contact_sync.ts";
 
 // ── Config ──────────────────────────────────────────────────────────────────
 
@@ -1658,6 +1661,19 @@ async function handleSendCampaign(p: SendCampaignPayload) {
     console.log(`Fetched ${recipients.length} opted-in contacts from DB`);
   }
 
+  // Never mail an address that complained or bounced permanently, whatever
+  // its opted_in says now (a Resend sync or another writer can flip it back).
+  // Fail closed: if the list can't be read, nothing is sent.
+  let blockedSkipped = 0;
+  if (!p.testEmail) {
+    const blocked = await loadBlockedEmails(supabase);
+    if (!blocked) return err(500, "Could not load the bounce/complaint block list; nothing was sent");
+    const d = dropBlocked(recipients, blocked);
+    recipients = d.recipients;
+    blockedSkipped = d.dropped;
+    if (blockedSkipped > 0) console.log(`Skipped ${blockedSkipped} recipient(s) who complained or bounced permanently`);
+  }
+
   // Resume mode — drop anyone we already emailed for this campaign so a
   // rate-limited / quota-capped prior run can be finished without double
   // mailing. Skip for test sends since those have a synthetic recipient.
@@ -1704,7 +1720,6 @@ async function handleSendCampaign(p: SendCampaignPayload) {
   const MAX_RETRIES = 3;
   let sent = 0;
   let errors: string[] = [];
-  const sentEvents: Array<Record<string, unknown>> = [];
 
   // Israeli Communications Law §30א requires commercial emails to be clearly
   // identified as advertising. Append " | פרסומת" to every sent subject line.
@@ -1781,11 +1796,12 @@ async function handleSendCampaign(p: SendCampaignPayload) {
         const resBody = await res.json();
         // Batch API returns { data: [{ id: "..." }, ...] } preserving order.
         const ids: Array<{ id?: string }> = Array.isArray(resBody?.data) ? resBody.data : [];
+        const batchEvents: SentRow[] = [];
         for (let j = 0; j < chunk.length; j++) {
           const id = ids[j]?.id;
           if (id) {
             sent++;
-            sentEvents.push({
+            batchEvents.push({
               user_id:         p.userId,
               campaign_id:     p.campaignId,
               resend_email_id: id,
@@ -1795,6 +1811,18 @@ async function handleSendCampaign(p: SendCampaignPayload) {
           } else {
             errors.push(`${chunk[j].email}: missing id in batch response`);
           }
+        }
+        // Written now, not after the last batch: resend-webhook links each
+        // delivered/opened event to its campaign through this row, and Resend
+        // reports within seconds. Also lets `resume` skip a half-finished
+        // send's recipients if this invocation is killed mid-way.
+        // Its own try: these emails are already sent, so a recording failure
+        // must not fall into the catch below and be reported as send errors.
+        try {
+          const rec = await recordSentBatch(supabase, batchEvents);
+          if (rec.error) console.error("sent event record error:", rec.error);
+        } catch (e: any) {
+          console.error("sent event record threw -", e?.message);
         }
       } else {
         // Batch as a whole failed — record the error for every recipient in
@@ -1817,19 +1845,6 @@ async function handleSendCampaign(p: SendCampaignPayload) {
 
     if (i + BATCH_SIZE < recipients.length) {
       await new Promise(resolve => setTimeout(resolve, BATCH_DELAY_MS));
-    }
-  }
-
-  // Bulk-insert every sent event in one round trip. 3k rows fits fine in a
-  // single insert and avoids 3k individual PostgREST calls that used to run
-  // inline in the old per-email loop.
-  if (sentEvents.length > 0) {
-    // Chunk the insert too — Postgres tolerates huge inserts but PostgREST
-    // limits payload size at ~4MB; 1k rows per chunk is safe.
-    for (let i = 0; i < sentEvents.length; i += 1000) {
-      const chunk = sentEvents.slice(i, i + 1000);
-      const { error: insertErr } = await supabase.from("campaign_events").insert(chunk);
-      if (insertErr) console.error("sent event bulk insert error:", insertErr.message);
     }
   }
 
@@ -1864,6 +1879,7 @@ async function handleSendCampaign(p: SendCampaignPayload) {
     errors:      errors.slice(0, 5),
     isTest:      !!p.testEmail,
     consentSkipped,
+    blockedSkipped,
   });
 }
 
@@ -2006,8 +2022,24 @@ async function handleSyncResendContacts(userId: string) {
 
   console.log(`Fetched ${allContacts.length} contacts from Resend in ${Date.now() - startedAt}ms (${page} pages)`);
 
-  // Build set of all Resend emails for cleanup
-  const resendEmails = new Set(allContacts.map((c: any) => (c.email || "").toLowerCase().trim()));
+  // Addresses already opted out here (unsubscribe, spam complaint, hard bounce).
+  // The sync never opts them back in (see contact_sync.ts); if this read fails,
+  // stop rather than upsert without it.
+  const optedOutHere = new Set<string>();
+  for (let from = 0; ; from += 1000) {
+    const { data: outRows, error: outErr } = await supabase
+      .from("marketing_contacts")
+      .select("email")
+      .eq("opted_in", false)
+      .order("id")
+      .range(from, from + 999);
+    if (outErr) {
+      console.error("sync: reading opted-out contacts failed:", outErr.message);
+      return err(500, `DB error reading opted-out contacts: ${outErr.message}`);
+    }
+    for (const r of outRows ?? []) if (r.email) optedOutHere.add(String(r.email).toLowerCase().trim());
+    if (!outRows || outRows.length < 1000) break;
+  }
 
   // 1. Bulk upsert all Resend contacts into Supabase in one call
   const rows = allContacts
@@ -2018,11 +2050,15 @@ async function handleSyncResendContacts(userId: string) {
         user_id:  userId,
         email,
         name:     [c.first_name, c.last_name].filter(Boolean).join(" ") || undefined,
-        opted_in: !c.unsubscribed,
+        opted_in: syncedOptedIn(!!c.unsubscribed, optedOutHere.has(email)),
         source:   "resend",
       };
     })
     .filter(Boolean);
+
+  // Subscribed in Resend but kept opted out here — reported so the owner can see it.
+  const keptOptedOut = allContacts.filter((c: any) =>
+    !c.unsubscribed && optedOutHere.has((c.email || "").toLowerCase().trim())).length;
 
   let synced = 0;
   let firstUpsertErr: string | null = null;
@@ -2090,8 +2126,8 @@ async function handleSyncResendContacts(userId: string) {
     if (!delErr && count) deleted += count;
   }
 
-  console.log(`Sync done: synced=${synced}, unsubscribed=${unsubscribed}, deleted=${deleted}, resend_total=${allContacts.length}`);
-  return ok({ ok: true, synced, unsubscribed, deleted, total: allContacts.length, upsertError: firstUpsertErr });
+  console.log(`Sync done: synced=${synced}, unsubscribed=${unsubscribed}, kept_opted_out=${keptOptedOut}, deleted=${deleted}, resend_total=${allContacts.length}`);
+  return ok({ ok: true, synced, unsubscribed, keptOptedOut, deleted, total: allContacts.length, upsertError: firstUpsertErr });
 }
 
 // ── Push Contacts to Resend ──────────────────────────────────────────────────
