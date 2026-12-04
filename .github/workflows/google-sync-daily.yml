@@ -3,7 +3,17 @@ name: Google sync (Ads + Search Console)
 # Runs twice a day so the advisor, the strategist, the SEO agent and the
 # dashboard always see current Google data:
 #   1. google-sync         Google Ads spend, campaigns, gclid → campaign mapping
-#   2. google-search-sync  Search Console keywords/pages (last 5 days; Search Console revises ~3)
+#                          (mode=performance)
+#   2. google-sync         Google Ads settings: account, campaign and ad-group
+#                          settings, audiences, conversion actions and goals
+#                          (mode=settings)
+#   3. google-search-sync  Search Console keywords/pages (last 5 days; Search Console revises ~3)
+# The settings step was missing from 2026-10-11 (when the schedule was added
+# with mode=performance only) until 2026-12-02: the settings blocks then ran
+# only from the dashboard's manual Sync button, last pressed 2026-10-10, so
+# google_conversion_actions, google_campaign_settings and the other settings
+# tables froze on that date. It is a separate call, not mode=all, so each
+# mode gets its own background-worker time budget.
 # Search Console had no schedule at all from 2026-04-21 (auto-sync.yml was
 # switched off) until this was added on 2026-11-03; the agents read the
 # google_search_console table, so it went stale silently. health-watchdog now
@@ -87,3 +97,24 @@ jobs:
             exit 1
           fi
           echo "::notice title=google-sync started::click_days=$DAYS, sync_log id $(jq -r '.sync_id // .id // "?"' resp.json 2>/dev/null)"
+
+      - name: Start google-sync settings
+        if: ${{ !cancelled() }}
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$SUPABASE_URL" ] && [ -n "$KEY" ] || { echo "::error::SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY repo secrets missing"; exit 1; }
+          # Answers 202 and works in the background, like the performance call.
+          code=$(curl -sS -o settings.json -w '%{http_code}' -X POST \
+            "$SUPABASE_URL/functions/v1/google-sync?mode=settings" \
+            -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" -d '{}' || true)
+          code=${code:-000}
+          echo "HTTP $code"
+          if [ "$code" -ge 300 ]; then
+            # Public repo: print only the function's own error field, never the raw body.
+            echo "::error title=google-sync settings HTTP $code::$(jq -r '.error // "no error field"' settings.json 2>/dev/null | head -c 200 | tr '\n' ' ' || true)"
+            exit 1
+          fi
+          echo "::notice title=google-sync settings started::sync_log id $(jq -r '.sync_id // "?"' settings.json 2>/dev/null)"
