@@ -1,0 +1,19 @@
+{
+  "format": "reel",
+  "bag": "GUJI.png",
+  "shots": [
+    {"photo": "upload_images/lifestyle/bar.jpg", "mode": "still", "seconds": 3, "focus": [0.62, 0.55],
+     "caption": "בוקר ברחובות", "sub": "מתחיל בקלייה של מינוטו"},
+    {"photo": "upload_images/lifestyle/window_wide.jpg", "mode": "animate", "seconds": 4, "replace_person": true,
+     "person": "a FICTIONAL woman in her early 30s with dark curly hair tied up in a loose bun, wearing a plain cream linen short-sleeve shirt with NO print",
+     "motion": "Very slow, straight dolly push-in from directly behind; the camera never orbits. She takes one slow sip, then gazes out of the window. Leaves outside sway gently.",
+     "caption": "קפה טרי", "sub": "קלוי טרי, כאן ברחובות"},
+    {"photo": "upload_images/lifestyle/window_cup.jpg", "mode": "animate", "seconds": 4, "replace_person": true,
+     "person": "a FICTIONAL woman in her early 30s with dark curly hair tied up in a loose bun, wearing a plain cream linen short-sleeve shirt with NO print",
+     "motion": "Nearly static camera. Soft shadows of palm leaves drift across the counter and the red cup. She turns her head slightly toward the street.",
+     "caption": "רגע של שקט"},
+    {"photo": "upload_images/lifestyle/cup_counter.jpg", "mode": "animate", "seconds": 4,
+     "motion": "Cinemagraph. Almost static camera, extremely slow push-in toward the red cup. Only the light moves: leaf shadows shift across the counter. Nothing outside moves. The latte art stays unchanged."}
+  ],
+  "end": {"title": "Guji, אתיופיה", "sub": "פירותי, הדרי, סיומת מתוקה"}
+}

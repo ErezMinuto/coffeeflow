@@ -34,3 +34,7 @@ video/out/
 reel.mp4
 facts.json
 reel-brief.json
+# Lifestyle reels (lifestyle-reel.yml): per-run media and outputs
+video/public/lifestyle/
+lifestyle-out/
+__pycache__/
