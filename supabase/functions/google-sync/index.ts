@@ -4,7 +4,9 @@
  * Modes (controlled by ?mode=... query param):
  *
  *   performance  — daily insights, creatives, keywords, search terms,
- *                  ad-group daily, gclid→campaign click mapping. Run
+ *                  ad-group daily, gclid→campaign click mapping, PMax search
+ *                  terms + categories (pmax_terms.ts, behind ops_profile
+ *                  'google_pmax_search_sync'). Run
  *                  before every doctor check.
  *
  *   settings     — account-level settings, campaign settings, ad group
@@ -38,6 +40,7 @@ import {
   campaignGoalConfigRow, campaignGoalRow, conversionActionRow, customerGoalRow, customGoalRow, dedupeRows,
 } from './conversion_goals.ts'
 import { MerchantError, listProducts, productRow, registerGcp, resolveAccountId } from './merchant.ts'
+import { PMAX_CONFIG_KEY, PMAX_TABLE, parsePmaxConfig, syncPmaxSearch } from './pmax_terms.ts'
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -127,6 +130,7 @@ serve(async (req) => {
     account_settings_rows: 0, campaign_settings_rows: 0, ad_group_settings_rows: 0,
     audience_rows: 0, conversion_action_rows: 0, conversion_goal_rows: 0,
     merchant_rows: 0, merchant_status: null as string | null,
+    pmax_search_rows: 0, pmax_status: null as string | null,
     errors: [] as string[],
   }
 
@@ -830,6 +834,41 @@ serve(async (req) => {
         log.error('block.click_view.fail', 'click_view block failed', { block: 'click_view' }, e)
         stats.errors.push(`click_view: ${e.message}`)
       }
+
+      // Performance Max search terms + search categories (pmax_terms.ts).
+      // search_term_view above has no PMax rows. Behind ops_profile
+      // 'google_pmax_search_sync'; missing row = off, dry_run = report only.
+      try {
+        const { data: cfgRow, error: cfgErr } = await supabase
+          .from('ops_profile').select('value').eq('key', PMAX_CONFIG_KEY).maybeSingle()
+        if (cfgErr) throw new Error(`ops_profile read: ${cfgErr.message}`)
+        const cfg = parsePmaxConfig(cfgRow?.value)
+        const pmaxStart = daysAgo(cfg.days)
+        const pmax = await syncPmaxSearch(cfg, pmaxStart, today, {
+          gaql: (q, label) => gaqlSearch(apiUrl, apiHeaders, q, label),
+          upsert: async (rows) => {
+            const { error } = await supabase.from(PMAX_TABLE).upsert(rows,
+              { onConflict: 'source,campaign_id,period_start,period_end,category_id,search_term' })
+            if (error) throw new Error(`${PMAX_TABLE} upsert: ${error.message}`)
+          },
+          warn: (event, message, data, err) => log.warn(event, message, data, err),
+        })
+        stats.pmax_status = pmax.status
+        stats.pmax_search_rows = pmax.written
+        stats.pmax = {
+          campaigns: pmax.campaigns, term_rows: pmax.term_rows, category_rows: pmax.category_rows,
+          window: [pmaxStart, today], sample: pmax.sample ?? [],
+        }
+        stats.errors.push(...pmax.errors)
+        log.info(`pmax.${pmax.status}`, `PMax search sync: ${pmax.status}`, {
+          campaigns: pmax.campaigns.length, term_rows: pmax.term_rows,
+          category_rows: pmax.category_rows, written: pmax.written, errors: pmax.errors.length,
+        })
+      } catch (e: any) {
+        log.error('block.pmax_search.fail', 'pmax_search block failed', { block: 'pmax_search' }, e)
+        stats.pmax_status = 'error'
+        stats.errors.push(`pmax_search: ${e.message}`)
+      }
     }
 
     // ════════════════════════════════════════════════════════════════════════
@@ -886,7 +925,7 @@ serve(async (req) => {
         + stats.account_settings_rows + stats.campaign_settings_rows
         + stats.ad_group_settings_rows + stats.audience_rows + stats.conversion_action_rows
         + stats.conversion_goal_rows
-        + stats.merchant_rows
+        + stats.merchant_rows + stats.pmax_search_rows
 
       await supabase.from('sync_log').update({
         status:    stats.errors.length ? 'partial' : 'success',
