@@ -32,6 +32,7 @@ import { callLoopAds } from '../_shared/loop_ads_client.ts'
 import { checkBlogKeywordLive } from '../_shared/keyword_research.ts'
 import { checkCannibalizationForQueue } from '../seo-agent/cannibalizationCheck.ts'
 import { GOOGLE_SEARCH_SPEC_SYSTEM, googleSearchSpecProblems } from '../_shared/google_search_spec.ts'
+import { fetchGoogleAdsRulesValue, forbiddenNegatives, formatGoogleAdsRules } from '../_shared/google_ads_rules.ts'
 import { BANNER_SYSTEM, bannerBrief, bannerPrompt, fallbackSceneBrief, parseBannerReply, type BannerSource } from './blog_banner.ts'
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!
@@ -315,24 +316,39 @@ async function snapshotGoogleAd(supabase: SupabaseClient, rec: RecommendationRow
     `Landing URL: ${landing}`,
     `Daily budget ILS: ${p.daily_budget_ils ?? 40}. Duration days: ${p.duration_days ?? 14}.`,
   ].filter(Boolean).join('\n') + revisionNote(rec)
+  // The owner's keyword/negative rules (ops_profile.google_ads_rules). A missing
+  // row gives the prompt's cautious fallback and an empty negatives check.
+  const rules = await fetchGoogleAdsRulesValue(supabase)
+  const system = `${GOOGLE_SEARCH_SPEC_SYSTEM}\n\nGOOGLE ADS BUSINESS RULES (from the owner; they override the negatives hint above):\n${formatGoogleAdsRules(rules)}`
   let lastError = ''
   for (let attempt = 0; attempt < 2; attempt++) {
     const res = await callClaude({
       sourceFn: 'strategist-executor', runId: rec.run_id, model: MODEL_CAMPAIGN,
-      system: GOOGLE_SEARCH_SPEC_SYSTEM,
+      system,
       messages: [{ role: 'user', content: brief + (lastError ? `\n\nYOUR PREVIOUS SPEC WAS REJECTED. Fix exactly this:\n${lastError}` : '') }],
       maxTokens: 3000, timeoutMs: 60_000,
     })
     let spec: Record<string, unknown>
     try { spec = parseClaudeJson<Record<string, unknown>>(res.text) } catch { lastError = 'output was not valid JSON'; continue }
     spec.campaign_type = 'search'
+    // Negatives the rules forbid are dropped, not argued over: removing one only
+    // widens a PAUSED draft that the critic and the owner still review, and the
+    // snapshot records what was removed so the critic sees it.
+    const forbidden = forbiddenNegatives(spec.negative_keywords, rules)
+    if (forbidden.length) {
+      const drop = new Set(forbidden.map(f => f.negative))
+      spec.negative_keywords = (spec.negative_keywords as unknown[]).filter(n => !(typeof n === 'string' && drop.has(n)))
+    }
     const local = googleSearchSpecProblems(spec)
     if (local.length) { lastError = local.join('; '); continue }
     try {
       await callLoopAds({ supabaseUrl: SUPABASE_URL, serviceKey: SERVICE_ROLE }, 'google', 'create',
         { idea_id: `srec:${rec.id}`, spec, validate_only: true })
     } catch (e) { lastError = e instanceof Error ? e.message : String(e); continue }
-    return { kind: 'ad_google', spec, keywords, landing_url: landing }
+    return {
+      kind: 'ad_google', spec, keywords, landing_url: landing,
+      ...(forbidden.length ? { removed_negatives: forbidden.map(f => ({ ...f, reason: 'ops_profile.google_ads_rules: never a negative' })) } : {}),
+    }
   }
   throw new Error(`ad_google spec not valid after 2 attempts: ${lastError.slice(0, 600)}`)
 }

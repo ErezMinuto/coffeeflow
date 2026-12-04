@@ -10,9 +10,10 @@
  *                  before every doctor check.
  *
  *   settings     — account-level settings, campaign settings, ad group
- *                  settings, audiences, conversion actions. Run rarely:
- *                  on-demand when user makes changes in Google Ads, or
- *                  on a daily cron.
+ *                  settings, audiences, conversion actions and conversion
+ *                  goals (which actions count per campaign). Run by
+ *                  google-sync-daily.yml twice a day, and by the
+ *                  dashboard's Sync button (mode all).
  *
  *   all (default) — both. Preserves the backwards-compatible cron behavior.
  *
@@ -35,6 +36,9 @@ import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.116.0'
 import { createLogger } from '../_shared/logger.ts'
 import { addKeywordRow, type KeywordTotals } from './keyword_agg.ts'
+import {
+  campaignGoalConfigRow, campaignGoalRow, conversionActionRow, customerGoalRow, customGoalRow, dedupeRows,
+} from './conversion_goals.ts'
 import { MerchantError, listProducts, productRow, registerGcp, resolveAccountId } from './merchant.ts'
 import { PMAX_CONFIG_KEY, PMAX_TABLE, parsePmaxConfig, syncPmaxSearch } from './pmax_terms.ts'
 
@@ -124,7 +128,7 @@ serve(async (req) => {
     campaign_rows: 0, ad_rows: 0, keyword_rows: 0, search_term_rows: 0,
     ad_group_daily_rows: 0, click_mapping_rows: 0,
     account_settings_rows: 0, campaign_settings_rows: 0, ad_group_settings_rows: 0,
-    audience_rows: 0, conversion_action_rows: 0,
+    audience_rows: 0, conversion_action_rows: 0, conversion_goal_rows: 0,
     merchant_rows: 0, merchant_status: null as string | null,
     pmax_search_rows: 0, pmax_status: null as string | null,
     errors: [] as string[],
@@ -186,6 +190,15 @@ serve(async (req) => {
       'Authorization':    `Bearer ${accessToken}`,
       'developer-token':  devToken ?? '',
       'Content-Type':     'application/json',
+    }
+
+    // One upsert per table; supabase-js reports failures in `error` instead
+    // of throwing, so check it — otherwise a failed write counts as synced.
+    const upsertRows = async (table: string, rows: any[], onConflict: string) => {
+      for (let i = 0; i < rows.length; i += 500) {
+        const { error } = await supabase.from(table).upsert(rows.slice(i, i + 500), { onConflict })
+        if (error) throw new Error(`${table} upsert: ${error.message}`)
+      }
     }
 
     const today    = toIsoDate(new Date())
@@ -366,6 +379,11 @@ serve(async (req) => {
 
       // Conversion actions — which are Primary vs Secondary. Doctor needs
       // this to make authoritative statements (no more heuristic guessing).
+      // Every status, not only ENABLED: with the old ENABLED filter an action
+      // that was later paused or removed was never fetched again, so its row
+      // kept saying ENABLED forever (337223023 still did, from April). Readers
+      // filter on status themselves. Removed actions stay listed by the API,
+      // so nothing needs pruning here.
       try {
         const q = `
           SELECT
@@ -374,6 +392,7 @@ serve(async (req) => {
             conversion_action.category,
             conversion_action.type,
             conversion_action.status,
+            conversion_action.origin,
             conversion_action.primary_for_goal,
             conversion_action.include_in_conversions_metric,
             conversion_action.counting_type,
@@ -381,34 +400,79 @@ serve(async (req) => {
             conversion_action.value_settings.default_value,
             conversion_action.value_settings.always_use_default_value
           FROM conversion_action
-          WHERE conversion_action.status = 'ENABLED'
         `
-        const rows = await gaqlSearch(apiUrl, apiHeaders, q, 'conversion_action')
-        for (const r of rows) {
-          const ca = r.conversionAction ?? {}
-          const vs = ca.valueSettings ?? {}
-          const ams = ca.attributionModelSettings ?? {}
-          const valueType = vs.defaultValue != null && vs.alwaysUseDefaultValue
-            ? 'DEFAULT'
-            : (vs.defaultValue != null ? 'DIFFERENT_VALUES' : 'NO_VALUE')
-          await supabase.from('google_conversion_actions').upsert({
-            action_id:              String(ca.id ?? ''),
-            name:                   ca.name ?? null,
-            category:               ca.category ?? null,
-            type:                   ca.type ?? null,
-            status:                 ca.status ?? null,
-            primary_for_goal:       ca.primaryForGoal ?? null,
-            include_in_conversions: ca.includeInConversionsMetric ?? null,
-            counting_type:          ca.countingType ?? null,
-            attribution_model:      ams.attributionModel ?? null,
-            value_type:             valueType,
-            synced_at:              new Date().toISOString(),
-          }, { onConflict: 'action_id' })
-          stats.conversion_action_rows++
-        }
+        const stamp = new Date().toISOString()
+        const rows = dedupeRows((await gaqlSearch(apiUrl, apiHeaders, q, 'conversion_action'))
+          .map((r) => conversionActionRow(r, stamp)), (x) => x.action_id)
+        await upsertRows('google_conversion_actions', rows, 'action_id')
+        stats.conversion_action_rows = rows.length
       } catch (e: any) {
         log.error('block.conversion_action.fail', 'conversion_action block failed', { block: 'conversion_action' }, e)
         stats.errors.push(`conversion_action: ${e.message}`)
+      }
+
+      // Conversion goals — which actions actually count in each campaign, so
+      // double counting (two PURCHASE actions counted in one campaign) is
+      // visible in google_purchase_double_count. Read-only: nothing here
+      // changes the Google Ads account. Each table is replaced by this run's
+      // answer (rows older than the run are pruned), so a goal switched off or
+      // a removed campaign does not linger. Customer goals, campaign goals and
+      // campaign configs always exist in a live account, so an empty answer
+      // is treated as a glitch and prunes nothing; zero custom goals is normal.
+      const goalBlocks: Array<{
+        label: string; table: string; onConflict: string; pruneWhenEmpty: boolean
+        query: string; toRow: (r: any, stamp: string) => any; key: (row: any) => string
+      }> = [
+        {
+          label: 'customer_conversion_goal', table: 'google_customer_conversion_goals',
+          onConflict: 'category,origin', pruneWhenEmpty: false,
+          query: `SELECT customer_conversion_goal.category, customer_conversion_goal.origin,
+                         customer_conversion_goal.biddable
+                  FROM customer_conversion_goal`,
+          toRow: customerGoalRow, key: (x) => `${x.category}|${x.origin}`,
+        },
+        {
+          label: 'campaign_conversion_goal', table: 'google_campaign_conversion_goals',
+          onConflict: 'campaign_id,category,origin', pruneWhenEmpty: false,
+          query: `SELECT campaign.id, campaign_conversion_goal.category,
+                         campaign_conversion_goal.origin, campaign_conversion_goal.biddable
+                  FROM campaign_conversion_goal
+                  WHERE campaign.status != 'REMOVED'`,
+          toRow: campaignGoalRow, key: (x) => `${x.campaign_id}|${x.category}|${x.origin}`,
+        },
+        {
+          label: 'conversion_goal_campaign_config', table: 'google_campaign_goal_config',
+          onConflict: 'campaign_id', pruneWhenEmpty: false,
+          query: `SELECT campaign.id, conversion_goal_campaign_config.goal_config_level,
+                         conversion_goal_campaign_config.custom_conversion_goal
+                  FROM conversion_goal_campaign_config
+                  WHERE campaign.status != 'REMOVED'`,
+          toRow: campaignGoalConfigRow, key: (x) => x.campaign_id,
+        },
+        {
+          label: 'custom_conversion_goal', table: 'google_custom_conversion_goals',
+          onConflict: 'goal_id', pruneWhenEmpty: true,
+          query: `SELECT custom_conversion_goal.id, custom_conversion_goal.name,
+                         custom_conversion_goal.status, custom_conversion_goal.conversion_actions
+                  FROM custom_conversion_goal`,
+          toRow: customGoalRow, key: (x) => x.goal_id,
+        },
+      ]
+      for (const b of goalBlocks) {
+        try {
+          const stamp = new Date().toISOString()
+          const rows = dedupeRows((await gaqlSearch(apiUrl, apiHeaders, b.query, b.label))
+            .map((r) => b.toRow(r, stamp)), b.key)
+          await upsertRows(b.table, rows, b.onConflict)
+          if (rows.length > 0 || b.pruneWhenEmpty) {
+            const { error } = await supabase.from(b.table).delete().lt('synced_at', stamp)
+            if (error) throw new Error(`${b.table} prune: ${error.message}`)
+          }
+          stats.conversion_goal_rows += rows.length
+        } catch (e: any) {
+          log.error(`block.${b.label}.fail`, `${b.label} block failed`, { block: b.label }, e)
+          stats.errors.push(`${b.label}: ${e.message}`)
+        }
       }
     }
 
@@ -860,6 +924,7 @@ serve(async (req) => {
         + stats.search_term_rows + stats.ad_group_daily_rows + stats.click_mapping_rows
         + stats.account_settings_rows + stats.campaign_settings_rows
         + stats.ad_group_settings_rows + stats.audience_rows + stats.conversion_action_rows
+        + stats.conversion_goal_rows
         + stats.merchant_rows + stats.pmax_search_rows
 
       await supabase.from('sync_log').update({
