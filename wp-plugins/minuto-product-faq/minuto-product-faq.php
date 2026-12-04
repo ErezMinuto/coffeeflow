@@ -2,10 +2,14 @@
 /**
  * Plugin Name:       Minuto Product FAQ
  * Description:       Per-product AND per-post FAQ rendering + FAQPage JSON-LD for AI/SEO discoverability.
- * Version:           0.8.0
+ * Version:           0.8.1
  * Author:            Minuto Cafe
  * Requires at least: 6.0
  * Requires PHP:      7.4
+ *
+ * v0.8.1: the theme prints the category description itself (the v0.8.0
+ * WooCommerce filter never fires on this site), so the finished category page
+ * is rewritten before it is sent. Same settings; unchanged when not matched.
  *
  * v0.8.0: a product category's text keeps a short intro above the products
  * and shows the rest under the grid (includes/category-description.php).

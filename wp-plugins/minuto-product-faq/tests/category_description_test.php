@@ -3,6 +3,8 @@
 define( 'ABSPATH', __DIR__ );
 function add_action() {}
 function add_filter() {}
+function wp_kses_post( $s ) { return $s; }
+function wpautop( $s ) { return $s; }
 require __DIR__ . '/../includes/category-description.php';
 $f = 0;
 function check( $n, $ok, $d = '' ) { global $f; echo ( $ok ? 'ok   ' : 'FAIL ' ) . $n . ( $ok || '' === $d ? '' : " — $d" ) . "\n"; if ( ! $ok ) $f++; }
@@ -32,6 +34,25 @@ check( 'empty: unchanged', '' === $i && '' === $r );
 check( 'mode on: every category', minuto_catdesc_enabled( 'on', array(), 55 ) );
 check( 'mode test: only listed categories', minuto_catdesc_enabled( 'test', array( 379 ), 379 ) && ! minuto_catdesc_enabled( 'test', array( 379 ), 380 ) );
 check( 'mode off: none', ! minuto_catdesc_enabled( 'off', array( 379 ), 379 ) );
+
+// ── v0.8.1: rewriting the finished page (structure of the live category page) ──
+$page = '<html><body><main id="main"><nav class="woocommerce-breadcrumb">x</nav>'
+	. "\n    <header class=\"woocommerce-products-header\">\n      <div class=\"term-description\"><p>פתיח קצר.</p>\r\n<p>שאר הטקסט.</p></div>    </header>"
+	. '<section wire:snapshot="{&quot;name&quot;:&quot;products-grid&quot;}">מוצרים</section></main><div class="mcp-pagination">1 2</div></body></html>';
+$more = minuto_catdesc_more_html( '<p>שאר הטקסט.</p>' );
+$out  = minuto_catdesc_rewrite_html( $page, '<p>פתיח קצר.</p>', $more );
+check( 'rewrite: header keeps the intro only', false !== strpos( $out, '<div class="term-description"><p>פתיח קצר.</p></div>    </header>' ), $out );
+check( 'rewrite: the rest is added right before </body>', false !== strpos( $out, $more . '</body>' ) );
+check( 'rewrite: everything else is unchanged', str_replace( array( $more, '<p>פתיח קצר.</p></div>' ), array( '', "<p>פתיח קצר.</p>\r\n<p>שאר הטקסט.</p></div>" ), $out ) === $page );
+check( 'rewrite: no products header → unchanged', minuto_catdesc_rewrite_html( '<body><div class="term-description">x</div></body>', 'a', 'b' ) === '<body><div class="term-description">x</div></body>' );
+$noDesc = '<body><header class="woocommerce-products-header"><h1>t</h1></header><div class="term-description">elsewhere</div></body>';
+check( 'rewrite: a term-description outside the header is not touched', minuto_catdesc_rewrite_html( $noDesc, 'a', 'b' ) === $noDesc );
+$nested = '<body><header class="woocommerce-products-header"><div class="term-description"><div class="x"><p>a</p></div><p>b</p></div></header>tail</body>';
+check( 'rewrite: nested <div> inside the description is handled', minuto_catdesc_rewrite_html( $nested, '<p>a</p>', 'M' ) === '<body><header class="woocommerce-products-header"><div class="term-description"><p>a</p></div></header>tailM</body>' );
+$unclosed = '<body><header class="woocommerce-products-header"><div class="term-description"><p>a</p></header></body>';
+check( 'rewrite: unclosed block → unchanged', minuto_catdesc_rewrite_html( $unclosed, 'a', 'b' ) === $unclosed );
+check( 'rewrite: no </body> → unchanged', minuto_catdesc_rewrite_html( '<header class="woocommerce-products-header"><div class="term-description">x</div></header>', 'a', 'b' ) === '<header class="woocommerce-products-header"><div class="term-description">x</div></header>' );
+check( 'more block: carries its id and the move script', false !== strpos( $more, 'id="minuto-catdesc-more"' ) && false !== strpos( $more, '[wire\\\\:snapshot]' ) );
 
 echo $f ? "\n$f failed\n" : "\nall passed\n";
 exit( $f ? 1 : 0 );

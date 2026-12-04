@@ -1,6 +1,6 @@
 <?php
 /**
- * Minuto Product FAQ — v0.8.0: category text below the products.
+ * Minuto Product FAQ — v0.8.1: category text below the products.
  *
  * The theme (Radicle) prints a product category's description above the
  * products grid. A long text (the "פולי קפה" category had 246 words on
@@ -11,13 +11,20 @@
  * Split: the intro is everything before the first <h2>; with no <h2>, the
  * first paragraph. A text that is only an intro is left as it is.
  *
- * How (same pattern as minuto-category-pagination, since the theme does not
- * fire WooCommerce's loop hooks):
- *   - woocommerce_taxonomy_archive_description_raw → only the intro is printed
- *     in the header;
- *   - wp_footer → the rest is printed, and a small script moves it right after
- *     the products grid (after the page links, when that plugin shows them).
- *     Without JavaScript it stays at the bottom of the page, still in the HTML.
+ * How:
+ *   - The theme prints the description itself: v0.8.0 relied on WooCommerce's
+ *     woocommerce_taxonomy_archive_description_raw filter, which the theme's
+ *     template never reaches (checked on the live site, 2026-12-04). So on a
+ *     product category page the finished HTML is rewritten before it is sent
+ *     (an output buffer): the term-description block in the products header
+ *     keeps the intro, and the rest is added before </body>. The WooCommerce
+ *     filter is kept for a theme that does use it.
+ *   - A small script moves the rest right after the products grid (after the
+ *     page links, when minuto-category-pagination shows them), the pattern
+ *     that plugin uses, since the theme does not fire WooCommerce's loop
+ *     hooks. Without JavaScript it stays at the bottom of the page, still in
+ *     the HTML.
+ *   - If the block is not exactly where expected, the page is sent unchanged.
  *
  * Safety: Settings → Minuto category text. Mode "test" (the default) changes
  * only the categories listed there (default 379, פולי קפה); "on" changes every
@@ -86,6 +93,52 @@ function minuto_catdesc_terms() {
 	return array_values( array_filter( array_map( 'intval', preg_split( '/[\s,]+/', $raw ) ) ) );
 }
 
+/** The block added under the grid: its HTML, a little CSS and the script that moves it. */
+function minuto_catdesc_more_html( $rest_html ) {
+	return '<style>.minuto-catdesc-more{max-width:72rem;margin:2rem auto;padding:0 1rem;box-sizing:border-box}.minuto-catdesc-more h2{font-size:1.25rem;margin:1.25rem 0 .5rem}</style>'
+		. '<div class="term-description minuto-catdesc-more" id="minuto-catdesc-more">' . $rest_html . '</div>'
+		. '<script>(function(){var el=document.getElementById("minuto-catdesc-more");if(!el)return;var grid=null,els=document.querySelectorAll("[wire\\\\:snapshot]");for(var i=0;i<els.length;i++){var s=els[i].getAttribute("wire:snapshot")||"";if(s.indexOf("\\"name\\":\\"products-grid\\"")!==-1){grid=els[i];break;}}if(!grid)return;var nav=document.querySelector(".mcp-pagination");var anchor=(nav&&grid.nextElementSibling===nav)?nav:grid;anchor.insertAdjacentElement("afterend",el);})();</script>';
+}
+
+/** The description HTML as WooCommerce prints it. */
+function minuto_catdesc_format( $html ) {
+	return function_exists( 'wc_format_content' ) ? wc_format_content( wp_kses_post( $html ) ) : wpautop( wp_kses_post( $html ) );
+}
+
+/**
+ * Rewrites a finished category page: the first term-description block after
+ * the WooCommerce products header gets $intro_html as its content, and
+ * $more_block is added before </body>. Returns the page unchanged when the
+ * header, the block, its closing tag or </body> is not where expected.
+ */
+function minuto_catdesc_rewrite_html( $html, $intro_html, $more_block ) {
+	$header = strpos( $html, 'class="woocommerce-products-header"' );
+	if ( false === $header ) {
+		return $html;
+	}
+	$header_end = strpos( $html, '</header>', $header );
+	if ( false === $header_end || ! preg_match( '/<div\b[^>]*\bclass="[^"]*\bterm-description\b[^"]*"[^>]*>/', $html, $m, PREG_OFFSET_CAPTURE, $header ) || $m[0][1] > $header_end ) {
+		return $html;
+	}
+	$open_end = $m[0][1] + strlen( $m[0][0] );
+	// The matching </div>: count nested <div>s inside the block.
+	$depth = 1;
+	$pos   = $open_end;
+	$close = null;
+	while ( $depth > 0 && preg_match( '/<(\/?)div\b[^>]*>/i', $html, $t, PREG_OFFSET_CAPTURE, $pos ) ) {
+		$depth += '/' === $t[1][0] ? -1 : 1;
+		$pos    = $t[0][1] + strlen( $t[0][0] );
+		if ( 0 === $depth ) {
+			$close = $t[0][1];
+		}
+	}
+	$body = strripos( $html, '</body>' );
+	if ( null === $close || $close > $header_end || false === $body || $body < $close ) {
+		return $html;
+	}
+	return substr( $html, 0, $open_end ) . $intro_html . substr( $html, $close, $body - $close ) . $more_block . substr( $html, $body );
+}
+
 /** The part moved under the grid on this request, set by the filter below. */
 $GLOBALS['minuto_catdesc_rest'] = '';
 
@@ -118,12 +171,40 @@ add_action(
 		if ( '' === $rest ) {
 			return;
 		}
-		$body = function_exists( 'wc_format_content' ) ? wc_format_content( wp_kses_post( $rest ) ) : wpautop( wp_kses_post( $rest ) );
-		echo '<style>.minuto-catdesc-more{max-width:72rem;margin:2rem auto;padding:0 1rem;box-sizing:border-box}.minuto-catdesc-more h2{font-size:1.25rem;margin:1.25rem 0 .5rem}</style>';
-		echo '<div class="term-description minuto-catdesc-more" id="minuto-catdesc-more">' . $body . '</div>'; // phpcs:ignore WordPress.Security.EscapeOutput -- wp_kses_post above
-		echo '<script>(function(){var el=document.getElementById("minuto-catdesc-more");if(!el)return;var grid=null,els=document.querySelectorAll("[wire\\\\:snapshot]");for(var i=0;i<els.length;i++){var s=els[i].getAttribute("wire:snapshot")||"";if(s.indexOf("\\"name\\":\\"products-grid\\"")!==-1){grid=els[i];break;}}if(!grid)return;var nav=document.querySelector(".mcp-pagination");var anchor=(nav&&grid.nextElementSibling===nav)?nav:grid;anchor.insertAdjacentElement("afterend",el);})();</script>';
+		echo minuto_catdesc_more_html( minuto_catdesc_format( $rest ) ); // phpcs:ignore WordPress.Security.EscapeOutput -- wp_kses_post in minuto_catdesc_format
 	},
 	6
+);
+
+// The theme prints the description itself, so the filter above never runs on
+// this site: rewrite the finished page instead. Started late on
+// template_redirect so this buffer sits inside WP Rocket's, and Rocket caches
+// the rewritten page.
+add_action(
+	'template_redirect',
+	function () {
+		if ( is_admin() || is_feed() || ! function_exists( 'is_product_category' ) || ! is_product_category() ) {
+			return;
+		}
+		$term = get_queried_object();
+		if ( ! $term || ! isset( $term->term_id, $term->description ) || ! minuto_catdesc_enabled( minuto_catdesc_mode(), minuto_catdesc_terms(), $term->term_id ) ) {
+			return;
+		}
+		list( $intro, $rest ) = minuto_catdesc_split( $term->description );
+		if ( '' === $rest ) {
+			return;
+		}
+		ob_start(
+			function ( $html ) use ( $intro, $rest ) {
+				// Already split by the WooCommerce filter (a theme that uses it).
+				if ( '' !== (string) $GLOBALS['minuto_catdesc_rest'] || false !== strpos( $html, 'id="minuto-catdesc-more"' ) ) {
+					return $html;
+				}
+				return minuto_catdesc_rewrite_html( $html, minuto_catdesc_format( $intro ), minuto_catdesc_more_html( minuto_catdesc_format( $rest ) ) );
+			}
+		);
+	},
+	99
 );
 
 // ── Settings → Minuto category text ─────────────────────────────────────────
