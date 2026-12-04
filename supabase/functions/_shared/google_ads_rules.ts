@@ -78,7 +78,8 @@ export async function loadGoogleAdsRules(supabase: SupabaseLike): Promise<string
 }
 
 // ── Deterministic check of proposed negatives ────────────────────────────────
-// Catches only what the row lists by name (the never_negative examples); a city
+// Catches only what the row lists by name (the never_negative examples), both
+// when a negative names one and when it would block a search for one; a city
 // or brand the row does not list is left to the prompt. Terms in
 // deliberate_exclusions are allowed: they are the owner's own exceptions.
 
@@ -104,7 +105,17 @@ function containsSeq(neg: string[], ex: string[]): boolean {
   return false
 }
 
-/** The negatives the rules forbid, each with the example it hit. [] when the
+/** True when a BROAD negative would block the example: every word of the
+ *  negative occurs in the example, in any order ("בית קפה" blocks the search
+ *  "בית קפה מינוטו"). google-ads-draft creates every negative as BROAD. */
+function blocksExample(neg: string[], ex: string[]): boolean {
+  if (!neg.length) return false
+  const words = new Set(ex)
+  return neg.every(t => words.has(t))
+}
+
+/** The negatives the rules forbid, each with the example it hit: the negative
+ *  names the example (containsSeq) or would block a search for it (blocksExample). [] when the
  *  row is missing or malformed (the prompt fallback covers that case). */
 export function forbiddenNegatives(negatives: unknown, value: unknown): Array<{ negative: string; matches: string; group: string }> {
   if (!Array.isArray(negatives) || !value || typeof value !== 'object' || Array.isArray(value)) return []
@@ -130,7 +141,7 @@ export function forbiddenNegatives(negatives: unknown, value: unknown): Array<{ 
     if (typeof n !== 'string') continue
     const nt = tokens(n)
     if (!nt.length || allowed.has(nt.join(' '))) continue
-    const hit = examples.find(e => containsSeq(nt, e.toks))
+    const hit = examples.find(e => containsSeq(nt, e.toks) || blocksExample(nt, e.toks))
     if (hit) out.push({ negative: n, matches: hit.ex, group: hit.group })
   }
   return out
