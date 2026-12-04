@@ -78,7 +78,36 @@ Deno.test('forbiddenNegatives: a BROAD negative that would block a protected sea
   const v = await migratedValue()
   const negs = ['בית קפה', 'קפה בית', 'קפה', 'ראשון', 'לציון', 'near', 'קפה ירוק', 'פולי קפה', 'בית', 'מכונת קפה', 'coffee near']
   const hits = forbiddenNegatives(negs, v)
-  assertEquals(hits.map(h => h.negative), ['בית קפה', 'קפה בית', 'קפה', 'ראשון', 'לציון', 'near', 'בית'])
+  // 'פולי קפה' is caught by the arabica rule in code: it would block "פולי קפה ערביקה".
+  assertEquals(hits.map(h => h.negative), ['בית קפה', 'קפה בית', 'קפה', 'ראשון', 'לציון', 'near', 'פולי קפה', 'בית'])
+  assertEquals(hits.find(h => h.negative === 'פולי קפה')?.group, 'arabica')
   assertEquals(hits[0], { negative: 'בית קפה', matches: 'בית קפה מינוטו', group: 'own_brand' })
   assertEquals(hits.find(h => h.negative === 'לציון')?.matches, 'ראשון לציון')
+})
+
+// ── arabicaNegatives: a rule in code, independent of the row ────────────────
+import { arabicaNegatives } from './google_ads_rules.ts'
+
+Deno.test('arabicaNegatives: refuses any negative naming arabica, any spelling', () => {
+  const negs = ['ערביקה', 'פולי קפה ערביקה', 'בערביקה', 'והערביקה', 'ערבייקה', 'ארביקה', 'Arabica', '100% ARABICA beans', 'arabika', '"ערביקה"', '[arabica coffee]']
+  assertEquals(arabicaNegatives(negs).map(h => h.negative), negs)
+  assert(arabicaNegatives(negs).every(h => h.group === 'arabica'))
+})
+
+Deno.test('arabicaNegatives: refuses a broad negative that would block an arabica search', () => {
+  const blocking = ['קפה', 'פולי קפה', 'פולי', 'coffee', 'beans', 'coffee beans', '100%']
+  assertEquals(arabicaNegatives(blocking).map(h => h.negative), blocking)
+  assertEquals(arabicaNegatives(['קפה'])[0].matches, 'קפה ערביקה')
+})
+
+Deno.test('arabicaNegatives: leaves unrelated negatives alone', () => {
+  const ok = ['פולי קפה ירוקים', 'פולי קפה ירוקים למכירה', 'ascaso', 'moccamaster', 'arabic coffee', 'קפה ערבי', 'jobs', 'מתכון', 'free', 'robusta']
+  assertEquals(arabicaNegatives(ok), [])
+  for (const v of [null, undefined, 'ערביקה', 42, {}, [1, null]]) assertEquals(arabicaNegatives(v), [])
+})
+
+Deno.test('forbiddenNegatives: arabica is caught even with no rules row, and not reported twice', async () => {
+  for (const v of [null, {}, []]) assertEquals(forbiddenNegatives(['ערביקה', 'ECM'], v).map(h => h.negative), ['ערביקה'])
+  const withRow = forbiddenNegatives(['ערביקה', 'מינוטו', 'פולי קפה ירוקים'], await migratedValue())
+  assertEquals(withRow.map(h => [h.negative, h.group]), [['ערביקה', 'arabica'], ['מינוטו', 'own_brand']])
 })

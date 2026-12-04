@@ -6,6 +6,7 @@ import {
   parseAction, releaseClaim, syncDraftBudget,
 } from './guards.ts'
 import { adCopyBrandViolation } from '../seo-agent/services/brandGuard.ts'
+import { arabicaNegatives } from '../_shared/google_ads_rules.ts'
 import { checkForwardBudget } from '../_shared/ad_budget_guard.ts'
 
 // Creates a PAUSED Google Ads campaign from a draft_google_campaign spec —
@@ -90,6 +91,15 @@ serve(async (req) => {
       ? adCopyBrandViolation(spec)
       : action === 'update_targeting' ? adCopyBrandViolation(body.targeting?.add_keywords, 'targeting.add_keywords') : null
     if (brandHit) throw new Error(`brand guard: ${brandHit.path} ${brandHit.why} ("${brandHit.text}"). Rewrite it around a Minuto roast.`)
+    // Arabica rule in code (owner, 2026-12-04): most Minuto beans are 100%
+    // arabica, so no negative may name arabica or block an arabica search.
+    // Refuses the whole request, validate_only included, before anything runs.
+    const arabicaHits = arabicaNegatives(
+      action === 'create' ? spec?.negative_keywords
+        : action === 'update_targeting' ? body.targeting?.negative_keywords : null)
+    if (arabicaHits.length) {
+      throw new Error(`arabica guard: never a negative keyword — most Minuto beans are 100% arabica. Refused: ${arabicaHits.map(h => `"${h.negative}" (matches "${h.matches}")`).join(', ')}. Remove these negatives; for a costly arabica search change its match type or bid instead.`)
+    }
 
     const supabase = createClient(
       Deno.env.get('SUPABASE_URL')!,
