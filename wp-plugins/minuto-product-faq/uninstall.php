@@ -30,3 +30,7 @@ $wpdb->delete(
 // each one is still recorded in CoffeeFlow's site_change_log).
 delete_option( 'minuto_redirects' );
 delete_option( 'minuto_faq_sitemap_flushed_version' );
+
+// v0.8.0: the category-text layout settings.
+delete_option( 'minuto_catdesc_mode' );
+delete_option( 'minuto_catdesc_terms' );

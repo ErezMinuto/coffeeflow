@@ -2,10 +2,23 @@
 /**
  * Plugin Name:       Minuto Product FAQ
  * Description:       Per-product AND per-post FAQ rendering + FAQPage JSON-LD for AI/SEO discoverability.
- * Version:           0.7.1
+ * Version:           0.8.2
  * Author:            Minuto Cafe
  * Requires at least: 6.0
  * Requires PHP:      7.4
+ *
+ * v0.8.2: the category description is stored as plain text (blank lines
+ * between paragraphs; WordPress adds <p> only when printing it), so the intro
+ * now also ends at the first blank line. v0.8.1 found no </p> and left the
+ * page unchanged.
+ *
+ * v0.8.1: the theme prints the category description itself (the v0.8.0
+ * WooCommerce filter never fires on this site), so the finished category page
+ * is rewritten before it is sent. Same settings; unchanged when not matched.
+ *
+ * v0.8.0: a product category's text keeps a short intro above the products
+ * and shows the rest under the grid (includes/category-description.php).
+ * Settings → Minuto category text: off / test (default: פולי קפה only) / on.
  *
  * v0.7.1: Rank Math rebuilds its sitemap when a page goes offline or online
  * or a redirect changes (includes/sitemap-cache.php), so a merged post leaves
@@ -204,6 +217,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 require_once __DIR__ . '/includes/seo-meta.php';
 require_once __DIR__ . '/includes/redirects.php';
 require_once __DIR__ . '/includes/sitemap-cache.php';
+require_once __DIR__ . '/includes/category-description.php';
 
 if ( ! defined( 'MINUTO_FAQ_META_KEY' ) ) {
 	define( 'MINUTO_FAQ_META_KEY', '_minuto_faq_published' );
