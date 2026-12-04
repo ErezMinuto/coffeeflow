@@ -870,12 +870,12 @@ serve(runLogged('health-watchdog', async (req, _log) => {
 
   if (error) {
     console.error(`[health-watchdog] task insert failed: ${error.message}`)
-    return jsonResponse({ ok: false, error: error.message, email_status: emailStatus, findings, signals }, 500)
+    return jsonResponse({ ok: false, error: error.message, email_status: emailStatus, approval_digest: digestStatus, findings, signals }, 500)
   }
   // Today's report replaces the earlier ones (each lists everything still
   // wrong), so only the newest stays in the approvals queue.
   const superseded = await closeSupersededHealthAlerts(supabase, data.id)
-  return jsonResponse({ ok: true, healthy: false, findings_count: findings.length, task_id: data.id, email_status: emailStatus, findings, signals, superseded })
+  return jsonResponse({ ok: true, healthy: false, findings_count: findings.length, task_id: data.id, email_status: emailStatus, approval_digest: digestStatus, findings, signals, superseded })
 }, {
   // Findings are the watchdog's OUTPUT, not its failure: a run that found
   // problems still ends 'success', so the runtime sentinel (which reads

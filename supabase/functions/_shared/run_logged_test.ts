@@ -139,6 +139,15 @@ Deno.test('queue worker: an idle tick that errored is logged', async () => {
   assert(terminal()[0]?.run_status === 'error', 'want error')
 })
 
+Deno.test('queue worker: a refusal code reaches the terminal row (sentinel: handled, not a crash)', async () => {
+  rows.length = 0
+  await runLogged('w', async () => json({ processed: 1, task_id: 't', ok: false, permanent: true, error: 'no studio photo for "X"', code: 'no_packshot' }), { judge: queueWorkerJudge })(post())
+  const t = terminal()[0]
+  assert(t?.run_status === 'error', 'still an error run')
+  assert(t?.data?.code === 'no_packshot', `want code in the terminal data, got ${JSON.stringify(t?.data)}`)
+  assert(!rows.some((r) => r.error_name || r.error_stack), 'no thrown-error fields')
+})
+
 Deno.test('queue worker: ok:false without error is success; failed:true at HTTP 200 is error', async () => {
   rows.length = 0
   await runLogged('w', async () => json({ processed: 1, task_id: 't', ok: false, reason: 'parent_superseded' }), { judge: queueWorkerJudge })(post())

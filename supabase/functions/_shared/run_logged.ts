@@ -73,6 +73,9 @@ const QUEUE_FIELDS = [
   'held_for_critique', 'handed_back', 'review_required', 'quota_exhausted', 'wp_post_id',
   'meta_action', 'render_mode', 'mode_escalated', 'destination', 'qa_passed', 'qa_attempt_count',
   'attach_skipped_reason', 'turns_used', 'text_length', 'returned',
+  // A worker's name for a deliberate refusal. The runtime sentinel counts an
+  // error run that carries a code as a handled refusal, not a crash.
+  'code',
 ] as const
 
 export function queueWorkerJudge(out: any, res: Response): RunJudgement {

@@ -786,7 +786,9 @@ async function handleShot(
   if (noPhoto.length) {
     const msg = `no studio photo for ${noPhoto.map(n => `"${n}"`).join(', ')}: upload it to marketing/upload_images/coffee_bags/ and add it to PACKSHOTS in _shared/shot_library.ts`
     await safeMarkFailed(supabase, task, msg, true)
-    return jsonResponse({ processed: 1, worker_id: workerId, task_id: task.id, ok: false, shot_type: shot.id, error: msg.slice(0, 400), permanent: true })
+    // A handled refusal, not a crash: the code tells the runtime sentinel so
+    // (health-watchdog counts an error run with no code as a crash).
+    return jsonResponse({ processed: 1, worker_id: workerId, task_id: task.id, ok: false, shot_type: shot.id, error: msg.slice(0, 400), permanent: true, code: 'no_packshot' })
   }
 
   const budget = shotBudget()
