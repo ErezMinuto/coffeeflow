@@ -1,6 +1,6 @@
 <?php
 /**
- * Minuto Product FAQ — v0.8.1: category text below the products.
+ * Minuto Product FAQ — v0.8.2: category text below the products.
  *
  * The theme (Radicle) prints a product category's description above the
  * products grid. A long text (the "פולי קפה" category had 246 words on
@@ -9,7 +9,9 @@
  * grid. Google still reads every word: the rest stays in the page's HTML.
  *
  * Split: the intro is everything before the first <h2>; with no <h2>, the
- * first paragraph. A text that is only an intro is left as it is.
+ * first paragraph: up to the first </p>, or, in a description stored as plain
+ * text (as on this site: WordPress adds the <p> tags only when it prints it),
+ * up to the first blank line. A text that is only an intro is left as it is.
  *
  * How:
  *   - The theme prints the description itself: v0.8.0 relied on WooCommerce's
@@ -61,10 +63,15 @@ function minuto_catdesc_split( $html ) {
 		$intro = substr( $html, 0, $h2 );
 		$rest  = substr( $html, $h2 );
 	} else {
-		$end = stripos( $html, '</p>' );
-		if ( false !== $end ) {
+		$end   = stripos( $html, '</p>' );
+		$blank = preg_match( '/\R[ \t]*\R/u', $html, $bm, PREG_OFFSET_CAPTURE ) ? $bm[0][1] : false;
+		if ( false !== $end && ( false === $blank || $end < $blank ) ) {
 			$intro = substr( $html, 0, $end + 4 );
 			$rest  = substr( $html, $end + 4 );
+		} elseif ( false !== $blank ) {
+			// Plain-text paragraphs: WordPress turns each blank line into </p><p>.
+			$intro = substr( $html, 0, $blank );
+			$rest  = substr( $html, $blank + strlen( $bm[0][0] ) );
 		}
 	}
 	$intro = trim( $intro );

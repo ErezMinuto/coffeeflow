@@ -54,5 +54,16 @@ check( 'rewrite: unclosed block → unchanged', minuto_catdesc_rewrite_html( $un
 check( 'rewrite: no </body> → unchanged', minuto_catdesc_rewrite_html( '<header class="woocommerce-products-header"><div class="term-description">x</div></header>', 'a', 'b' ) === '<header class="woocommerce-products-header"><div class="term-description">x</div></header>' );
 check( 'more block: carries its id and the move script', false !== strpos( $more, 'id="minuto-catdesc-more"' ) && false !== strpos( $more, '[wire\\\\:snapshot]' ) );
 
+// ── v0.8.2: the description as WordPress stores it on this site (plain text, blank lines) ──
+$stored = "פולי קפה טריים בקלייה מקומית ברחובות הם הלב של מינוטו. \r\n\r\nקפה ספשלטי ופולים חד-זניים:\r\nהמומחיות שלנו היא להביא קפה איכותי.\r\n\r\nתערובות הבית (בלנדים):\r\nאריסטו ואינטנסו.";
+list( $i, $r ) = minuto_catdesc_split( $stored );
+check( 'plain text: intro ends at the first blank line', 'פולי קפה טריים בקלייה מקומית ברחובות הם הלב של מינוטו.' === $i, $i );
+check( 'plain text: the rest starts at the next paragraph', 0 === strpos( $r, 'קפה ספשלטי ופולים חד-זניים:' ), $r );
+check( 'plain text: no words are lost', minuto_catdesc_words( $stored ) === minuto_catdesc_words( $i ) + minuto_catdesc_words( $r ) );
+list( $i, $r ) = minuto_catdesc_split( "שורה אחת\nושורה שנייה באותה פסקה" );
+check( 'plain text, one paragraph (single line breaks only): unchanged', "שורה אחת\nושורה שנייה באותה פסקה" === $i && '' === $r );
+list( $i, $r ) = minuto_catdesc_split( "<p>פתיח</p>\n\nשאר" );
+check( 'a </p> before the first blank line wins', '<p>פתיח</p>' === $i && 'שאר' === $r, "$i | $r" );
+
 echo $f ? "\n$f failed\n" : "\nall passed\n";
 exit( $f ? 1 : 0 );
