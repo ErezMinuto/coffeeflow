@@ -22,6 +22,8 @@
 //      runaway loops, edge crashes / killed runs from system_logs. Repeating
 //      bugs are filed into strategist_signals as 'open' bug_reports for the
 //      fixer agent (bug_signals.ts) — a human still approves each one.
+//      Partial runs (finished, a step failed) are a WARN per function in the
+//      email, never a fixer signal.
 //
 // Outputs SILENT-OK when everything is healthy (no spammy daily "all
 // good" tasks).
@@ -38,9 +40,9 @@ import { budgetFinding } from './budget.ts'
 import { getMonthToDateSpendUsd } from '../seo-agent/db.ts'
 import { BUDGET_ALERT_SHARE, BUDGET_CEILING_USD } from '../seo-agent/strategistConfig.ts'
 import {
-  chatLoopFindings, edgeCrashFindings, visualQaFindings,
+  chatLoopFindings, edgeCrashFindings, partialRunFindings, visualQaFindings,
   CRASH_WINDOW_HOURS, VISUAL_WINDOW_HOURS,
-  type BugSignalDraft, type ChatRow, type FailedVisualTask, type LogErrorLine, type LogRun, type SentinelFinding,
+  type BugSignalDraft, type ChatRow, type FailedVisualTask, type LogErrorLine, type LogPartialLine, type LogRun, type SentinelFinding,
 } from './runtime_sentinel.ts'
 import { fileBugSignals } from './bug_signals.ts'
 
@@ -240,7 +242,7 @@ const EXPECTED_FRESH_DATA: Array<{
 interface HealthFinding {
   severity: 'WARN' | 'ERROR'
   category: 'cron_silent' | 'cron_missing' | 'cron_disabled' | 'cron_failed' | 'data_stale' | 'task_failure_rate' | 'task_stuck' | 'no_learnings' | 'api_errors' | 'token_expiry' | 'artisan_coverage'
-            | 'visual_qa_spike' | 'chat_runaway' | 'edge_crash' | 'edge_timeout_risk' | 'strategist_loop_stuck' | 'budget'
+            | 'visual_qa_spike' | 'chat_runaway' | 'edge_crash' | 'edge_timeout_risk' | 'edge_partial' | 'strategist_loop_stuck' | 'budget'
   message:  string
   context?: Record<string, unknown>
 }
@@ -822,6 +824,21 @@ serve(runLogged('health-watchdog', async (req, _log) => {
         lines = (l ?? []) as LogErrorLine[]
       }
       addSentinel(edgeCrashFindings([...(runs ?? []), ...(slowRuns ?? [])] as LogRun[], lines))
+
+      // Partial runs: finished, but logged a failed step (warn or error).
+      const partialRunIds = (runs ?? []).filter(r => r.status === 'partial').map(r => r.run_id).slice(0, 200)
+      let partialLines: LogPartialLine[] = []
+      if (partialRunIds.length > 0) {
+        const { data: pl, error: pErr } = await supabase
+          .from('system_logs')
+          .select('run_id, level, event, message')
+          .in('run_id', partialRunIds)
+          .in('level', ['warn', 'error'])
+          .limit(1000)
+        if (pErr) console.warn(`[health-watchdog] system_logs partial lines failed: ${pErr.message}`)
+        partialLines = (pl ?? []) as LogPartialLine[]
+      }
+      addSentinel(partialRunFindings((runs ?? []) as LogRun[], partialLines))
     }
   } catch (e: any) {
     console.warn(`[health-watchdog] system_logs scan threw: ${e?.message ?? e}`)

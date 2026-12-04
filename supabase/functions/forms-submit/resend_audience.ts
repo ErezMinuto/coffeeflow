@@ -25,14 +25,23 @@ export interface PushOptions {
   apiKey: string
   audienceId: string
   fetchFn?: typeof fetch
+  /** Wait before the one PATCH retry. Tests pass 0. */
+  retryDelayMs?: number
 }
 
 export interface PushResult {
   ok: boolean
   /** true when an existing contact was PATCHed back to unsubscribed:false */
   resubscribed?: boolean
+  /** Which request failed: the audience POST, or the re-subscribe PATCH. */
+  step?: 'post' | 'patch'
+  /** PATCH attempts made (1, or 2 after a retry). */
+  patchAttempts?: number
   error?: string
 }
+
+/** Worth one more try: rate limit, Resend server error, or a network error. */
+const isTransient = (status: number) => status === 429 || status >= 500
 
 const DUPLICATE_RE = /already.*exist|duplicate/i
 
@@ -45,7 +54,7 @@ export async function pushToResendAudience(
   try {
     return await push(email, name, opts)
   } catch (e) {
-    return { ok: false, error: `Resend request failed: ${(e as Error)?.message ?? e}` }
+    return { ok: false, step: 'post', error: `Resend audience POST failed: ${(e as Error)?.message ?? e}` }
   }
 }
 
@@ -71,15 +80,30 @@ async function push(email: string, name: string | undefined, opts: PushOptions):
   if (res.ok) return { ok: true }
   const text = await res.text().catch(() => '')
   if (!(res.status === 422 && DUPLICATE_RE.test(text))) {
-    return { ok: false, error: `Resend audience POST ${res.status}: ${text.slice(0, 200)}` }
+    return { ok: false, step: 'post', error: `Resend audience POST ${res.status}: ${text.slice(0, 200)}` }
   }
 
   // Existing contact: the POST did not touch its unsubscribed flag. Clear it.
-  const patch = await fetchFn(
-    `https://api.resend.com/contacts/${encodeURIComponent(email)}`,
-    { method: 'PATCH', headers, body: JSON.stringify({ unsubscribed: false }) },
-  )
-  if (patch.ok) return { ok: true, resubscribed: true }
-  const ptext = await patch.text().catch(() => '')
-  return { ok: false, error: `Resend contact PATCH ${patch.status}: ${ptext.slice(0, 200)}` }
+  // If this fails, Resend keeps the contact unsubscribed and the next
+  // sync-resend-contacts opts them out again, so a transient failure gets one
+  // retry and a final failure is reported with step 'patch' for the caller to log.
+  let lastError = ''
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    if (attempt === 2) await new Promise(r => setTimeout(r, opts.retryDelayMs ?? 1000))
+    let status = 0
+    try {
+      const patch = await fetchFn(
+        `https://api.resend.com/contacts/${encodeURIComponent(email)}`,
+        { method: 'PATCH', headers, body: JSON.stringify({ unsubscribed: false }) },
+      )
+      if (patch.ok) return { ok: true, resubscribed: true, patchAttempts: attempt }
+      status = patch.status
+      const ptext = await patch.text().catch(() => '')
+      lastError = `Resend contact PATCH ${patch.status}: ${ptext.slice(0, 200)}`
+    } catch (e) {
+      lastError = `Resend contact PATCH failed: ${(e as Error)?.message ?? e}`
+    }
+    if (status && !isTransient(status)) return { ok: false, step: 'patch', patchAttempts: attempt, error: lastError }
+  }
+  return { ok: false, step: 'patch', patchAttempts: 2, error: lastError }
 }

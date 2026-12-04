@@ -27,7 +27,7 @@
 // A one-off carries no signal: it goes in the email, and only a repeat earns a
 // place in the fixer's queue.
 
-export type SentinelCategory = 'visual_qa_spike' | 'chat_runaway' | 'edge_crash' | 'edge_timeout_risk'
+export type SentinelCategory = 'visual_qa_spike' | 'chat_runaway' | 'edge_crash' | 'edge_timeout_risk' | 'edge_partial'
 
 export interface BugSignalDraft {
   /** Stable across runs — the same bug must never be filed twice. Hyphens only (used in a LIKE). */
@@ -436,5 +436,66 @@ export function edgeCrashFindings(runs: LogRun[], errorLines: LogErrorLine[], no
     })
   }
 
+  return findings
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 4. Partial runs — finished, but a step failed
+// ────────────────────────────────────────────────────────────────────────────
+//
+// logger.finish('partial') means the run did most of its job and logged what
+// it could not do: a news feed that would not load, a sign-up that did not
+// reach Resend (forms-submit). Nothing crashed, so edgeCrashFindings skips
+// them, and before this they reached no one. One WARN per function, with the
+// failed steps; never a fixer signal (a failing upstream is usually not a code bug).
+
+/** A warn/error line of a partial run (system_logs). */
+export interface LogPartialLine {
+  run_id: string
+  level: string | null
+  event: string | null
+  message: string | null
+}
+
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g
+/** Findings go to the email and to seo_tasks; the address is in the run's own log. */
+const maskEmails = (s: string) => s.replace(EMAIL_RE, '[email]')
+
+export function partialRunFindings(runs: LogRun[], lines: LogPartialLine[], now = Date.now()): SentinelFinding[] {
+  const partial = runs.filter(r => r.status === 'partial' && ago(now, r.started_at) <= CRASH_WINDOW_HOURS)
+  if (partial.length === 0) return []
+  const ids = new Set(partial.map(r => r.run_id))
+  const linesByRun = new Map<string, LogPartialLine[]>()
+  for (const l of lines) {
+    if (!ids.has(l.run_id) || l.event === 'run.finish') continue
+    linesByRun.set(l.run_id, [...(linesByRun.get(l.run_id) ?? []), l])
+  }
+
+  const perFn = new Map<string, LogRun[]>()
+  for (const r of partial) perFn.set(r.fn, [...(perFn.get(r.fn) ?? []), r])
+
+  const findings: SentinelFinding[] = []
+  for (const [fn, fnRuns] of perFn) {
+    // Distinct failed steps, most frequent first: "source.fail: Perfect Daily Grind failed (×3)".
+    const counts = new Map<string, number>()
+    for (const r of fnRuns) {
+      const seen = new Set<string>()
+      for (const l of linesByRun.get(r.run_id) ?? []) {
+        const step = maskEmails([l.event, l.message].filter(Boolean).join(': ')).slice(0, 160)
+        if (step && !seen.has(step)) { seen.add(step); counts.set(step, (counts.get(step) ?? 0) + 1) }
+      }
+    }
+    const steps = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3)
+      .map(([m, n]) => n > 1 ? `${m} (×${n})` : m)
+    const runIds = fnRuns.map(r => r.run_id)
+    findings.push({
+      severity: 'WARN',
+      category: 'edge_partial',
+      message: `${fn}: ${fnRuns.length} run(s) finished partial in ${CRASH_WINDOW_HOURS}h` +
+        (steps.length ? ` — ${steps.join('; ')}` : '') +
+        `. ./scripts/logs.sh run ${runIds[0]}`,
+      context: { fn, partial: fnRuns.length, run_ids: runIds.slice(0, 10), steps },
+    })
+  }
   return findings
 }
