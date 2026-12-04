@@ -73,3 +73,12 @@ Deno.test('forbiddenNegatives: deliberate exclusions are allowed, missing/malfor
   assertEquals(forbiddenNegatives('ECM', await migratedValue()), [])
   assertEquals(forbiddenNegatives([7, null, ''], await migratedValue()), [])
 })
+
+Deno.test('forbiddenNegatives: a BROAD negative that would block a protected search is caught', async () => {
+  const v = await migratedValue()
+  const negs = ['בית קפה', 'קפה בית', 'קפה', 'ראשון', 'לציון', 'near', 'קפה ירוק', 'פולי קפה', 'בית', 'מכונת קפה', 'coffee near']
+  const hits = forbiddenNegatives(negs, v)
+  assertEquals(hits.map(h => h.negative), ['בית קפה', 'קפה בית', 'קפה', 'ראשון', 'לציון', 'near', 'בית'])
+  assertEquals(hits[0], { negative: 'בית קפה', matches: 'בית קפה מינוטו', group: 'own_brand' })
+  assertEquals(hits.find(h => h.negative === 'לציון')?.matches, 'ראשון לציון')
+})
