@@ -368,3 +368,9 @@ Deno.test('planners are told which coffees a bag shot can show, jars marked', ()
   assert(list.includes('Guji') && list.includes('Sweet Leona (jar)') && list.includes('Aji Bourbon (jar)'), list)
   assert(plannerShotInstructions().includes(list))
 })
+
+Deno.test('a coffee with no studio photo (or an invented one) is caught; a real one is not', () => {
+  assertEquals(productsWithoutPackshot({ product_name: 'פולי קפה קולומביה סופרימו חד זני - Minuto Specialty Coffee Colombia Supremo' }).length, 1)
+  assertEquals(productsWithoutPackshot({ product_name: 'Minuto Specialty Coffee Aristo 330g' }), [])
+  assertEquals(productsWithoutPackshot({ product_names: ['Aristo', 'Colombia Supremo'] }), ['Colombia Supremo'])
+})

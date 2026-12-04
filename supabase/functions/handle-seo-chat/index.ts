@@ -26,7 +26,7 @@ import { proposeChange } from '../_shared/site_change_log.ts'
 import { readPost, siteEnv } from '../_shared/site_io.ts'
 import { SITE_CHANGE_ACTIONS, applyDirect, handleSiteChangeAction, resolveWpId } from './site_changes.ts'
 import { CHAT_SYSTEM_PROMPT } from '../seo-agent/prompts/chat.ts'
-import { applyPlannedShot, withIgDestination } from '../_shared/shot_library.ts'
+import { applyPlannedShot, packshotCoffeeList, productsWithoutPackshot, withIgDestination, type ShotSlots } from '../_shared/shot_library.ts'
 import {
   callClaude,
   parseClaudeJson,
@@ -952,6 +952,18 @@ async function executeTool(
           const picked = applyPlannedShot(brief_data, { enabled: Deno.env.get('SHOT_LIBRARY_ENABLED') === 'true' })
           brief_data = picked.brief
           shotNote = picked.note
+          // A bag shot can only show a coffee we have a studio photo of (the
+          // worker refuses any other, and an invented name such as "Colombia
+          // Supremo", 2026-12-04, is caught the same way). Refuse here, with the
+          // list, so the agent picks a real one instead of queuing a dead task.
+          if (brief_data.render_mode === 'bag_hero') {
+            const planned = (brief_data.planned_shot ?? {}) as Record<string, unknown>
+            const slots = (brief_data.shot_slots ?? planned.shot_slots ?? {}) as ShotSlots
+            const missing = productsWithoutPackshot(slots)
+            if (missing.length) {
+              return { ok: false, payload: { error: `No studio photo for ${missing.map(n => `"${n}"`).join(', ')}, so a bag shot cannot show it. Use the exact catalog name of one of these coffees: ${packshotCoffeeList()}. Or pick a shot without a bag.` } }
+            }
+          }
         }
         // The post publishes the caption its visual was picked for unless it
         // brings its own.
