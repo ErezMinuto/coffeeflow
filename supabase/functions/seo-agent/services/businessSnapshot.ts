@@ -31,6 +31,7 @@ import { fetchTopOrganicLandingPages, fetchTopKeywords, type Ga4LandingPageSigna
 import { fetchTopOrganicPosts, fetchTopConvertingAds, type OrganicPostSignal, type AdInsightSignal } from './metaApi.ts'
 import { getRecentLearnings } from '../db.ts'
 import { fetchActivePaidCampaigns } from './paidCampaigns.ts'
+import { fetchConversionSetup } from './conversionSetup.ts'
 import type { LearningRow } from '../types.ts'
 import type {
   BusinessSnapshot,
@@ -384,6 +385,7 @@ export async function assembleBusinessSnapshot(
     learnings,
     resolvedTheses,
     activePaid,
+    conversionSetup,
   ] = await Promise.all([
     safe('sales', fetchSalesSnapshot(supabase, salesWindowDays)),
     safe('customer_segments', fetchCustomerSegmentSummary(supabase)),
@@ -399,6 +401,7 @@ export async function assembleBusinessSnapshot(
     safe('learnings', getRecentLearnings(supabase, { limit: 15 })),
     safe('resolved_theses', fetchResolvedTheses(supabase)),
     safe('active_paid_campaigns', fetchActivePaidCampaigns(supabase)),
+    safe('google_conversion_setup', fetchConversionSetup(supabase)),
   ])
 
   // Inventory is large + mostly healthy; surface only the actionable subset so
@@ -407,7 +410,9 @@ export async function assembleBusinessSnapshot(
     ? (inventory as InventoryAlert[]).filter(i => i.state !== 'healthy').sort((a, b) => a.packed_stock - b.packed_stock)
     : inventory
 
-  const snapshot: BusinessSnapshot = {
+  // google_conversion_setup is typed here rather than in BusinessSnapshot
+  // (../types.ts): editing types.ts redeploys every function that bundles it.
+  const snapshot: BusinessSnapshot & { google_conversion_setup: unknown } = {
     as_of: new Date().toISOString(),
     north_star: 'revenue',
     sales: sales as SalesSnapshot | { error: string },
@@ -424,6 +429,7 @@ export async function assembleBusinessSnapshot(
     resolved_theses: resolvedTheses as unknown[] | { error: string },
     recent_learnings: learnings as LearningRow[] | { error: string },
     active_paid_campaigns: activePaid,
+    google_conversion_setup: conversionSetup,
   }
 
   // Deep key-sort so the serialized prefix is byte-stable across runs (the cache
