@@ -14,7 +14,7 @@ import {
 import { pageKey } from './seo_audit_analysis.ts'
 import {
   CATEGORY_TEXT_WORDS, classifyUrl, cleanCategoryText, insertLink, proposalReason, seoProblems, visibleWords, hasWideDash, WIDE_DASH_RULE, PRODUCT_TEXT_WORDS, SHORT_TEXT_WORDS, faqProblems, numbersNotInCatalog, PRICE_IN_TEXT, PRICE_RULE,
-  appendSection, carryOverSection, mergeEvidence } from './seo_site_logic.ts'
+  appendSection, carryOverSection, mergeEvidence, categoryTextShapeProblems } from './seo_site_logic.ts'
 
 interface Ctx { runId: string }
 
@@ -142,6 +142,8 @@ async function proposeSiteChange(supabase: SupabaseClient, ctx: Ctx, input: Reco
     if (c.words < CATEGORY_TEXT_WORDS.min || c.words > CATEGORY_TEXT_WORDS.max) return { error: `category_text has ${c.words} words; write between ${CATEGORY_TEXT_WORDS.min} and ${CATEGORY_TEXT_WORDS.max}` }
     const cur = (await readTermDescription(env, r.id)).description
     if (cur.trim() === c.html) return { error: 'category_text is what the page already has' }
+    const shape = categoryTextShapeProblems(c.html, visibleWords(cur))
+    if (shape.length) return { error: `category_text: ${shape.join('; ')}` }
     planned.push({ target_type: 'term_description', after: c.html, before: cur })
   }
   if (input.product_status !== undefined) {
@@ -307,7 +309,7 @@ export const SEO_SITE_TOOL_DEFS = [
   },
   {
     name: 'propose_site_change',
-    description: 'FILE A PROPOSAL (the owner approves or rejects it in the dashboard; nothing changes on the site before that, and every approved change can be undone). Call read_site_fields first. Give any of: seo {title 15–65 chars, description 70–160 chars, focus_keyword} (category, product or post), category_text (category only: the HTML shown on the category page, 120–900 words, Hebrew, facts ONLY from the catalog and the data you read — never invent origins, prices or claims), product_status (publish|draft, product only), product_description (product only: the HTML of the product page description, 150–700 words, Hebrew; simple tags p/h2/h3/ul/li/strong only; facts ONLY from read_site_fields: every number must appear in the product catalog data), product_short_description (product only: the short text next to the price, 8–80 words, same fact rule), product_faq (product only: 3–8 {q, a} pairs in plain Hebrew, replacing the whole FAQ of the page; same fact rule). reason = the evidence with numbers; expected_result = what should move and by how much; check_after_days (default 28). At most a few per run, money first.',
+    description: 'FILE A PROPOSAL (the owner approves or rejects it in the dashboard; nothing changes on the site before that, and every approved change can be undone). Call read_site_fields first. Give any of: seo {title 15–65 chars, description 70–160 chars, focus_keyword} (category, product or post), category_text (category only: the HTML shown on the category page, 120–900 words, Hebrew, facts ONLY from the catalog and the data you read — never invent origins, prices or claims; open with ONE intro <p> of 15–50 words, which is shown above the products, then <h2> sections, which are shown under them; at most 20% longer than the current text), product_status (publish|draft, product only), product_description (product only: the HTML of the product page description, 150–700 words, Hebrew; simple tags p/h2/h3/ul/li/strong only; facts ONLY from read_site_fields: every number must appear in the product catalog data), product_short_description (product only: the short text next to the price, 8–80 words, same fact rule), product_faq (product only: 3–8 {q, a} pairs in plain Hebrew, replacing the whole FAQ of the page; same fact rule). reason = the evidence with numbers; expected_result = what should move and by how much; check_after_days (default 28). At most a few per run, money first.',
     input_schema: {
       type: 'object',
       properties: {

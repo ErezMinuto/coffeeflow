@@ -110,6 +110,38 @@ export function visibleWords(html: string): number {
 export const CATEGORY_TEXT_WORDS = { min: 120, max: 900 }
 
 /**
+ * Shape of a category text (owner, 2026-12-04: the text pushed the products
+ * below the fold). The site shows the first part above the products and the
+ * rest under the grid (minuto-product-faq v0.8.0): everything before the first
+ * <h2>, or the first paragraph. So the text must open with a short intro
+ * paragraph, use real <h2> headings (not a "heading:" line), and not grow
+ * round after round.
+ */
+export const CATEGORY_INTRO_WORDS = { min: 15, max: 50 }
+export const CATEGORY_TEXT_GROWTH = 1.2   // at most 20% longer than the text it replaces (above 150 words)
+
+export function categoryTextShapeProblems(html: string, currentWords: number): string[] {
+  const s = String(html ?? '').trim()
+  const problems: string[] = []
+  const firstP = /^<p>([\s\S]*?)<\/p>/i.exec(s)
+  if (!firstP) {
+    problems.push('open with one short intro paragraph <p> (it is shown above the products)')
+  } else {
+    const w = visibleWords(firstP[1])
+    if (w < CATEGORY_INTRO_WORDS.min || w > CATEGORY_INTRO_WORDS.max) {
+      problems.push(`the intro paragraph has ${w} words; write ${CATEGORY_INTRO_WORDS.min}-${CATEGORY_INTRO_WORDS.max} (it is shown above the products, the rest goes under them)`)
+    }
+  }
+  if (visibleWords(s) > 80 && !/<h2[\s>]/i.test(s)) problems.push('split the rest into sections with <h2> headings')
+  if (/:\s*<br\s*\/?>/i.test(s)) problems.push('a heading must be an <h2>, not a line ending with ":" and a line break')
+  const words = visibleWords(s)
+  if (currentWords >= 150 && words > Math.round(currentWords * CATEGORY_TEXT_GROWTH)) {
+    problems.push(`the page already has ${currentWords} words; keep the new text within ${Math.round(currentWords * CATEGORY_TEXT_GROWTH)} (improve it, do not keep lengthening it)`)
+  }
+  return problems
+}
+
+/**
  * Prices in page text. The product page shows the price (and the price per
  * 100 g) itself; a price written into a description or FAQ duplicates it and
  * goes stale the day the price changes.

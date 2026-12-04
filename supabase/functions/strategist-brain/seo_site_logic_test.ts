@@ -1,5 +1,5 @@
 // deno run -A supabase/functions/strategist-brain/seo_site_logic_test.ts
-import { appendSection, carryOverSection, mergeEvidence, WIDE_DASH, PRICE_IN_TEXT, hasWideDash, faqProblems, numbersNotInCatalog, classifyUrl, cleanCategoryText, escAttr, insertLink, isSiteLink, proposalReason, seoProblems, visibleWords } from './seo_site_logic.ts'
+import { appendSection, carryOverSection, categoryTextShapeProblems, mergeEvidence, WIDE_DASH, PRICE_IN_TEXT, hasWideDash, faqProblems, numbersNotInCatalog, classifyUrl, cleanCategoryText, escAttr, insertLink, isSiteLink, proposalReason, seoProblems, visibleWords } from './seo_site_logic.ts'
 
 let failures = 0
 function check(name: string, ok: boolean, detail = '') {
@@ -117,5 +117,29 @@ check('check date kept between 7 and 90 days', proposalReason({ reason: 'a', exp
   check('append: section added at the end, rest unchanged', appendSection('<p>a</p>\n\n', '<h2>b</h2>') === '<p>a</p>\n\n<h2>b</h2>\n')
 }
 
+
+// ── category text shape (intro above the products, the rest under them) ─────
+{
+  const intro = '<p>' + 'פולי קפה טריים בקלייה מקומית ברחובות, חד-זניים ותערובות הבית, נשלחים טריים עד הבית '.repeat(1).trim() + ' מבחר רחב לכל שיטת הכנה.</p>'
+  const body = '<h2>חד-זניים</h2><p>' + 'מילה '.repeat(70) + '</p><h2>תערובות</h2><p>' + 'מילה '.repeat(40) + '</p>'
+  const good = categoryTextShapeProblems(intro + body, 0)
+  check(`good text has no problems: ${good.join(' | ')}`, good.length === 0)
+
+  const noIntro = categoryTextShapeProblems('<h2>כותרת</h2><p>' + 'מילה '.repeat(100) + '</p>', 0)
+  check('a text that opens with a heading is refused', noIntro.some(p => p.includes('intro paragraph')))
+
+  const longIntro = categoryTextShapeProblems('<p>' + 'מילה '.repeat(80) + '</p>' + body, 0)
+  check('a long intro is refused', longIntro.some(p => p.includes('the intro paragraph has 80 words')))
+
+  const fakeHeadings = categoryTextShapeProblems(intro + '<p>קפה ספשלטי ופולים חד-זניים:<br>' + 'מילה '.repeat(100) + '</p>', 0)
+  check('pseudo-headings are refused', fakeHeadings.some(p => p.includes('<h2> headings')) && fakeHeadings.some(p => p.includes('line ending with ":"')))
+
+  const grown = categoryTextShapeProblems(intro + body, 100)
+  check('growth is not checked below 150 current words', grown.length === 0)
+  const tooLong = categoryTextShapeProblems(intro + body + '<p>' + 'מילה '.repeat(200) + '</p>', 246)
+  check(`more than 20% longer than 246 words is refused: ${tooLong.join(' | ')}`, tooLong.some(p => p.includes('within 295')))
+}
+
 if (failures) { console.error(`\n${failures} FAILED`); Deno.exit(1) }
 console.log('\nall passed')
+
