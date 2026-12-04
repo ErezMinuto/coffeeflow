@@ -100,6 +100,20 @@ export const GATES: Record<string, { cases: Case[]; preflight?: boolean; env?: R
   // Signed-in staff only: the service role is nobody, so it cannot upload either.
   'supplier-invoices': { cases: [{ name: 'POST ingest', body: { action: 'ingest', mime: 'image/jpeg', data: '' }, allow: ['employee', 'schedule_manager', 'admin'] }] },
   'artisan-import': { cases: [{ name: 'POST', body: { roast_id: 1, filename: 'a.alog', content: '{}' }, allow: ['employee', ...SCHEDULERS] }] },
+  // The order form is public on purpose; every PO/invoice/shipping action is staff
+  // (a person: the service role passes isStaff() but has no user to record).
+  'weizmann-orders': {
+    env: { WEIZMANN_PO_INGEST_SECRET: 'test-ingest-secret' },
+    cases: [
+      { name: 'catalog (public on purpose)', body: { action: 'catalog' }, allow: ALL },
+      { name: 'po_ingest', body: { action: 'po_ingest', data: '' }, allow: ['employee', 'schedule_manager', 'admin'] },
+      { name: 'po_ingest with a wrong script secret', headers: { 'x-po-ingest-secret': 'wrong' }, body: { action: 'po_ingest', data: '' }, allow: ['employee', 'schedule_manager', 'admin'] },
+      { name: 'po_ingest from the Gmail script', headers: { 'x-po-ingest-secret': 'test-ingest-secret' }, body: { action: 'po_ingest', data: '' }, allow: ALL },
+      { name: 'issue_invoice', body: { action: 'issue_invoice', order_id: 'x' }, allow: ['employee', 'schedule_manager', 'admin'] },
+      { name: 'mark_shipped', body: { action: 'mark_shipped', order_id: 'x', tracking_number: 'T', packed_by: 'P' }, allow: ['employee', 'schedule_manager', 'admin'] },
+      { name: 'refresh_catalog', body: { action: 'refresh_catalog' }, allow: ['employee', 'schedule_manager', 'admin', 'service'] },
+    ],
+  },
   'generate-campaign': {
     env: { RESEND_AUDIENCE_ID: 'test-audience' },
     cases: [

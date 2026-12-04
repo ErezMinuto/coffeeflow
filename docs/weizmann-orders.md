@@ -1,0 +1,101 @@
+# Weizmann Institute orders
+
+Automates the Weizmann ordering procedure: quote → purchase order (הזמנת רכש) → tax invoice → packing → tracking.
+The quote and the tax invoice are **real MFlow documents**.
+
+## Rules that must not change
+
+- Every document is issued to the **existing MFlow customer "מכון וייצמן למדע"** (contact id `561367`, CO6682).
+  No MFlow contact is ever created. The requester appears only in the sale notes.
+- Sale notes keep the layout Minuto already uses: name / mobile / "מכון ויצמן, הרצל 234 רחובות" + building, floor, room / "הזמנת רכש N".
+- Below ₪300 the order gets one line of the MFlow product **"משלוח"** (`972225`) at ₪30.
+- Prices are MFlow's own product prices (cached in `weizmann_catalog`, refreshed from the staff page).
+- A PO is attached to a quote automatically only when it has a PO number, exactly one open quote has the same total,
+  and the requester's name is on the PO. Anything else waits for a person.
+- The tax invoice is issued only by a staff click (two-step confirm). MFlow refuses a second tax invoice on the same sale.
+
+## Flow
+
+| Step | Who | What happens |
+|------|-----|--------------|
+| 1 | Requester | Fills `/weizmann` (public). Only `@weizmann.ac.il` addresses. Gets a confirm link by email. |
+| 2 | Automatic | The click creates the MFlow quotation (`POST /api/v3/sells/create`, `doc_type: quotation`) and emails its PDF link. |
+| 3 | Automatic / staff | The PO PDF arrives (Gmail script or upload on `/weizmann-orders`). Claude reads PO number, total, requester; the matcher attaches it or queues it for review. |
+| 4 | Staff | "הפקת חשבונית מס" converts the quotation (`PUT /api/v3/sells/update/{id}` with `converting_doc: true, doc_type: tax_invoice`), adds the PO number to the notes, emails the invoice PDF link. |
+| 5 | Staff | Packer enters their name + tracking number → order is `shipped`. |
+
+Statuses: `pending_confirm → creating_quote → quote_sent → po_received → invoicing → invoiced → shipped` (or `cancelled`, `failed`).
+
+## Pieces
+
+- Edge function: `supabase/functions/weizmann-orders/` (`index.ts` I/O, `logic.ts` pure rules + `logic_test.ts`).
+  `verify_jwt=false`; gates in code, covered by `bash scripts/ci/gate-boot-tests.sh weizmann-orders`.
+- Tables: `weizmann_catalog`, `weizmann_orders`, `weizmann_pos`; bucket `weizmann-po` (private).
+  Migration `supabase/migrations/20261204120000_weizmann_orders.sql`.
+- Pages: `/weizmann` (public form, `src/components/weizmann/WeizmannOrderForm.jsx`),
+  `/weizmann-orders` (staff, `WeizmannOrders.jsx`).
+- Logs: `./scripts/logs.sh runs` → function `weizmann-orders`.
+
+## Edge-function secrets
+
+| Name | Required | Notes |
+|------|----------|-------|
+| `MFLOW_PUBLIC_KEY`, `MFLOW_SECRET_KEY` | yes | already set for `stock-update` |
+| `RESEND_API_KEY`, `ANTHROPIC_API_KEY` | yes | already set |
+| `WEIZMANN_PO_INGEST_SECRET` | for the Gmail script | any long random string; the same value goes into the script's properties |
+| `WEIZMANN_FORM_URL` | no | default `https://coffeeflow-neon.vercel.app/weizmann`; the confirm link points here |
+| `WEIZMANN_PO_EMAIL` | no | address requesters send POs to (default `info@minuto.co.il`) |
+
+## Gmail → PO intake (Google Apps Script)
+
+Runs inside Minuto's Google Workspace, so no Google Cloud project or OAuth app is needed.
+
+1. In Gmail, create a filter for Weizmann PO emails (e.g. from `@weizmann.ac.il` with a PDF attachment) that applies the label **`weizmann-po`**.
+2. Open https://script.google.com → New project, paste the script below.
+3. Project Settings → Script properties: `INGEST_URL` = `https://ytydgldyeygpzmlxvpvb.supabase.co/functions/v1/weizmann-orders`,
+   `INGEST_SECRET` = the same value as `WEIZMANN_PO_INGEST_SECRET`.
+4. Triggers → Add trigger → `ingestWeizmannPOs`, time-driven, every 10 minutes. Approve the Gmail permission prompt.
+
+```javascript
+function ingestWeizmannPOs() {
+  const props = PropertiesService.getScriptProperties();
+  const url = props.getProperty('INGEST_URL');
+  const secret = props.getProperty('INGEST_SECRET');
+  const label = GmailApp.getUserLabelByName('weizmann-po');
+  const done = GmailApp.getUserLabelByName('weizmann-po-done') || GmailApp.createLabel('weizmann-po-done');
+  if (!label) return;
+  for (const thread of label.getThreads(0, 20)) {
+    let ok = true;
+    for (const msg of thread.getMessages()) {
+      for (const att of msg.getAttachments()) {
+        if (att.getContentType() !== 'application/pdf') continue;
+        const res = UrlFetchApp.fetch(url, {
+          method: 'post',
+          contentType: 'application/json',
+          headers: { 'x-po-ingest-secret': secret },
+          payload: JSON.stringify({
+            action: 'po_ingest',
+            filename: att.getName(),
+            data: Utilities.base64Encode(att.getBytes()),
+            email_from: msg.getFrom(),
+            email_subject: msg.getSubject(),
+          }),
+          muteHttpExceptions: true,
+        });
+        if (res.getResponseCode() >= 300) { ok = false; console.error(res.getContentText()); }
+      }
+    }
+    if (ok) { thread.removeLabel(label); thread.addLabel(done); }
+  }
+}
+```
+
+The same PDF sent twice is stored once (sha-256), so re-runs are harmless.
+
+## Going live (in order)
+
+1. Apply the migration (dev first, then prod).
+2. Merge → CI deploys `weizmann-orders`.
+3. On `/weizmann-orders` click "רענון מחירים מ־MFlow" and check the prices against MFlow.
+4. One real test order end to end, with Erez watching, before sharing `/weizmann` with the institute.
+5. Set `WEIZMANN_PO_INGEST_SECRET` and install the Gmail script.
