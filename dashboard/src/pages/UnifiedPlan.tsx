@@ -179,8 +179,8 @@ function GoogleAdsCard({ plan }: { plan: Plan }) {
               <dt className="text-[13px] font-medium text-surface-900">{s.name}</dt>
               <dd className="text-[13px] text-surface-700 num">
                 {s.budget_limited_days} מתוך {s.days} ימים מוגבלי תקציב
-                {' · '}אובדן חשיפות לתקציב {s.avg_budget_lost_is_pct ?? '—'}%
-                {' · '}לדירוג {s.avg_rank_lost_is_pct ?? '—'}%
+                {' · '}אובדן חשיפות לתקציב {s.avg_budget_lost_is_pct != null ? `${s.avg_budget_lost_is_pct}%` : 'לא ידוע'}
+                {' · '}לדירוג {s.avg_rank_lost_is_pct != null ? `${s.avg_rank_lost_is_pct}%` : 'לא ידוע'}
                 {' · '}ROAS {s.roas}
                 {s.daily_budget_ils != null && <> · תקציב יומי {formatCurrency(s.daily_budget_ils)}</>}
               </dd>
