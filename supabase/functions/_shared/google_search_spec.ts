@@ -27,6 +27,44 @@ Return JSON only:
  "creative": {"headlines": [3-15 strings, each <= 30 characters], "descriptions": [2-4 strings, each <= 90 characters], "path1": "<= 15 chars", "path2": "<= 15 chars"},
  "landing_page_url": "https://www.minuto.co.il/..." (use the landing URL given)}`
 
+/** GOOGLE_SEARCH_SPEC_SYSTEM plus the owner's Google Ads rules (the prompt
+ *  section loadGoogleAdsRules returns). The rules come last and win over the
+ *  generic negative-keyword hint above them. */
+export function googleSearchSpecSystem(googleAdsRules: string): string {
+  const rules = googleAdsRules.trim()
+  if (!rules) return GOOGLE_SEARCH_SPEC_SYSTEM
+  return `${GOOGLE_SEARCH_SPEC_SYSTEM}
+
+OWNER'S GOOGLE ADS RULES (binding for "keywords" and "negative_keywords"; they override the negative-keyword hint above):
+${rules}`
+}
+
+// Lowercased word tokens (Hebrew and Latin letters, digits). Punctuation,
+// Google match-type wrappers ("…", […]) and a leading "-" are dropped.
+const tokens = (s: string): string[] => s.toLowerCase().normalize('NFC').split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean)
+const containsRun = (hay: string[], needle: string[]): boolean =>
+  needle.length > 0 && needle.length <= hay.length &&
+  hay.some((_, i) => i + needle.length <= hay.length && needle.every((t, j) => hay[i + j] === t))
+
+/** Warnings (not refusals) for negative_keywords that clash with the owner's
+ *  never-negative examples: the negative contains the example as whole words
+ *  ("rocket espresso" vs "Rocket"), or the example contains the negative, so a
+ *  phrase negative would block it ("בית קפה" vs "בית קפה מינוטו"). Whole-word
+ *  only: Hebrew prefixed forms ("ברחובות") are not caught. Never throws. */
+export function neverNegativeClashes(negatives: unknown, neverNegative: string[]): string[] {
+  if (!Array.isArray(negatives) || !Array.isArray(neverNegative)) return []
+  const examples = neverNegative.filter((e): e is string => typeof e === 'string').map(e => ({ e, t: tokens(e) })).filter(x => x.t.length)
+  const out: string[] = []
+  for (const n of negatives) {
+    if (typeof n !== 'string') continue
+    const nt = tokens(n)
+    if (!nt.length) continue
+    const hit = examples.find(x => containsRun(nt, x.t) || containsRun(x.t, nt))
+    if (hit) out.push(`negative keyword "${n}" clashes with the owner's never-negative example "${hit.e}"`)
+  }
+  return out
+}
+
 const len = (s: string) => Array.from(s).length   // code points, not UTF-16 units
 
 /** Every problem with a spec, or [] when it is within Google's limits and our rules. */

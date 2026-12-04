@@ -62,13 +62,36 @@ export function formatGoogleAdsRules(value: unknown): string {
   return [...lines, `(Recorded by the ${src || 'owner'}. A negative that breaks these rules needs the owner's explicit OK for that exact term.)`].join('\n')
 }
 
-/** Reads the row and formats it. Never throws: a read error gives the fallback. */
-export async function loadGoogleAdsRules(supabase: SupabaseLike): Promise<string> {
+/** Every never-negative example in the row (all groups), type-checked like
+ *  formatGoogleAdsRules. [] for a missing or malformed row. Never throws. */
+export function neverNegativeExamples(value: unknown): string[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return []
+  const nn = (value as Record<string, unknown>).never_negative
+  if (!nn || typeof nn !== 'object' || Array.isArray(nn)) return []
+  return Object.values(nn as Record<string, unknown>).slice(0, 10).flatMap(g =>
+    g && typeof g === 'object' && !Array.isArray(g) ? strList((g as Record<string, unknown>).examples) : [])
+}
+
+export interface GoogleAdsRulesData {
+  /** The prompt section (formatGoogleAdsRules, or the cautious fallback). */
+  prompt: string
+  /** neverNegativeExamples of the row; [] when it is missing or unreadable. */
+  neverNegative: string[]
+}
+
+/** Reads the row once: the prompt section plus the raw never-negative examples.
+ *  Never throws: a read error gives the fallback prompt and no examples. */
+export async function loadGoogleAdsRulesData(supabase: SupabaseLike): Promise<GoogleAdsRulesData> {
   try {
     const { data, error } = await supabase.from('ops_profile').select('value').eq('key', GOOGLE_ADS_RULES_KEY).maybeSingle()
-    if (error) return MISSING
-    return formatGoogleAdsRules(data?.value)
+    if (error) return { prompt: MISSING, neverNegative: [] }
+    return { prompt: formatGoogleAdsRules(data?.value), neverNegative: neverNegativeExamples(data?.value) }
   } catch {
-    return MISSING
+    return { prompt: MISSING, neverNegative: [] }
   }
+}
+
+/** Reads the row and formats it. Never throws: a read error gives the fallback. */
+export async function loadGoogleAdsRules(supabase: SupabaseLike): Promise<string> {
+  return (await loadGoogleAdsRulesData(supabase)).prompt
 }

@@ -31,7 +31,8 @@ import { claimLoopRows, finishLoopRow, sweepStaleLoop } from '../_shared/strateg
 import { callLoopAds } from '../_shared/loop_ads_client.ts'
 import { checkBlogKeywordLive } from '../_shared/keyword_research.ts'
 import { checkCannibalizationForQueue } from '../seo-agent/cannibalizationCheck.ts'
-import { GOOGLE_SEARCH_SPEC_SYSTEM, googleSearchSpecProblems } from '../_shared/google_search_spec.ts'
+import { googleSearchSpecProblems, googleSearchSpecSystem, neverNegativeClashes } from '../_shared/google_search_spec.ts'
+import { loadGoogleAdsRulesData } from '../_shared/google_ads_rules.ts'
 import { BANNER_SYSTEM, bannerBrief, bannerPrompt, fallbackSceneBrief, parseBannerReply, type BannerSource } from './blog_banner.ts'
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!
@@ -315,11 +316,15 @@ async function snapshotGoogleAd(supabase: SupabaseClient, rec: RecommendationRow
     `Landing URL: ${landing}`,
     `Daily budget ILS: ${p.daily_budget_ils ?? 40}. Duration days: ${p.duration_days ?? 14}.`,
   ].filter(Boolean).join('\n') + revisionNote(rec)
+  // The owner's keyword / negative rules (ops_profile.google_ads_rules). Never
+  // throws: a missing row gives an "ask before excluding" fallback section.
+  const rules = await loadGoogleAdsRulesData(supabase)
+  const system = googleSearchSpecSystem(rules.prompt)
   let lastError = ''
   for (let attempt = 0; attempt < 2; attempt++) {
     const res = await callClaude({
       sourceFn: 'strategist-executor', runId: rec.run_id, model: MODEL_CAMPAIGN,
-      system: GOOGLE_SEARCH_SPEC_SYSTEM,
+      system,
       messages: [{ role: 'user', content: brief + (lastError ? `\n\nYOUR PREVIOUS SPEC WAS REJECTED. Fix exactly this:\n${lastError}` : '') }],
       maxTokens: 3000, timeoutMs: 60_000,
     })
@@ -332,7 +337,10 @@ async function snapshotGoogleAd(supabase: SupabaseClient, rec: RecommendationRow
       await callLoopAds({ supabaseUrl: SUPABASE_URL, serviceKey: SERVICE_ROLE }, 'google', 'create',
         { idea_id: `srec:${rec.id}`, spec, validate_only: true })
     } catch (e) { lastError = e instanceof Error ? e.message : String(e); continue }
-    return { kind: 'ad_google', spec, keywords, landing_url: landing }
+    // Flag-only: a clash is shown to the critic and the owner in the snapshot,
+    // never a refusal (the owner decides whether it becomes one).
+    const ruleWarnings = neverNegativeClashes(spec.negative_keywords, rules.neverNegative)
+    return { kind: 'ad_google', spec, keywords, landing_url: landing, ...(ruleWarnings.length ? { rule_warnings: ruleWarnings } : {}) }
   }
   throw new Error(`ad_google spec not valid after 2 attempts: ${lastError.slice(0, 600)}`)
 }

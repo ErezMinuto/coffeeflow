@@ -4,7 +4,7 @@
 //   deno test -A --node-modules-dir=none supabase/functions/_shared/google_ads_rules_test.ts
 import { assert, assertEquals, assertStringIncludes } from 'https://deno.land/std@0.224.0/assert/mod.ts'
 import { PGlite } from 'npm:@electric-sql/pglite@0.2.17'
-import { formatGoogleAdsRules, loadGoogleAdsRules } from './google_ads_rules.ts'
+import { formatGoogleAdsRules, loadGoogleAdsRules, loadGoogleAdsRulesData, neverNegativeExamples } from './google_ads_rules.ts'
 
 async function migratedValue(): Promise<unknown> {
   const db = new PGlite()
@@ -47,4 +47,26 @@ Deno.test('loadGoogleAdsRules never throws', async () => {
   const ok = await loadGoogleAdsRules(chain({ data: { value: await migratedValue() }, error: null }))
   assertStringIncludes(ok, 'ascaso')
   assertEquals(ok.includes('missing'), false)
+})
+
+Deno.test('neverNegativeExamples lists every group from the migrated row, not the exclusions', async () => {
+  const ex = neverNegativeExamples(await migratedValue())
+  for (const t of ['ECM', 'Rocket', 'Eureka', 'Wendougee', 'Profitec', 'פרופיטק', 'Comandante', 'קומנדנטה', 'Bialetti', 'ביאלטי', 'moka', 'מקינטה',
+    'אשקלון', 'ראשון לציון', 'near me', 'רחובות', 'minuto', 'מינוטו', 'בית קפה מינוטו']) assert(ex.includes(t), t)
+  assert(!ex.includes('ascaso') && !ex.includes('moccamaster'))
+  for (const v of [null, 'x', [], {}, { never_negative: 'nope' }, { never_negative: { a: 5, b: { examples: 'ECM' } } }]) assertEquals(neverNegativeExamples(v), [])
+})
+
+Deno.test('loadGoogleAdsRulesData: prompt + examples, safe on errors', async () => {
+  const chain = (result: unknown, throws = false) => ({
+    from: () => ({ select: () => ({ eq: () => ({ maybeSingle: () => throws ? Promise.reject(new Error('boom')) : Promise.resolve(result) }) }) }),
+  })
+  const ok = await loadGoogleAdsRulesData(chain({ data: { value: await migratedValue() }, error: null }))
+  assertStringIncludes(ok.prompt, 'NEVER add these as negative keywords')
+  assert(ok.neverNegative.includes('ECM'))
+  for (const bad of [chain({ data: null, error: null }), chain({ data: null, error: { message: 'denied' } }), chain(null, true)]) {
+    const r = await loadGoogleAdsRulesData(bad)
+    assertStringIncludes(r.prompt, 'missing or unreadable')
+    assertEquals(r.neverNegative, [])
+  }
 })

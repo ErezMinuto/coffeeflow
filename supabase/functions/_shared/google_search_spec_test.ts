@@ -1,5 +1,5 @@
 // deno run --allow-read supabase/functions/_shared/google_search_spec_test.ts
-import { googleSearchSpecProblems } from './google_search_spec.ts'
+import { GOOGLE_SEARCH_SPEC_SYSTEM, googleSearchSpecProblems, googleSearchSpecSystem, neverNegativeClashes } from './google_search_spec.ts'
 
 let failures = 0
 function check(name: string, ok: boolean, detail = '') {
@@ -29,6 +29,28 @@ check('http refused', probs({ landing_page_url: 'http://www.minuto.co.il/x' }).l
 check('empty keywords refused', probs({ keywords: [] }).length > 0)
 check('long path refused', probs({ creative: { ...good.creative, path1: 'x'.repeat(16) } }).length > 0)
 check('non-object refused', googleSearchSpecProblems(null).length > 0)
+
+// googleSearchSpecSystem: the base prompt unchanged, the owner's rules appended after it.
+const rulesText = 'NEVER add these as negative keywords or exclusions:\n- equipment_brands: Examples: ECM, Rocket.'
+const sys = googleSearchSpecSystem(rulesText)
+check('spec prompt starts with the unchanged base prompt', sys.startsWith(GOOGLE_SEARCH_SPEC_SYSTEM))
+check('spec prompt ends with the owner rules', sys.endsWith(rulesText) && sys.includes("OWNER'S GOOGLE ADS RULES"))
+check('empty rules give the base prompt', googleSearchSpecSystem('  ') === GOOGLE_SEARCH_SPEC_SYSTEM)
+
+// neverNegativeClashes: flag-only, whole words, both directions.
+const nn = ['ECM', 'Rocket', 'Bialetti', 'ביאלטי', 'moka', 'ראשון לציון', 'near me', 'minuto', 'מינוטו', 'בית קפה מינוטו']
+const clash = (negs: unknown) => neverNegativeClashes(negs, nn)
+check('exact brand negative flagged', clash(['ecm']).length === 1)
+check('brand inside a longer negative flagged', clash(['rocket espresso']).length === 1)
+check('Hebrew brand flagged', clash(['ביאלטי']).length === 1)
+check('match-type wrappers ignored', clash(['"Bialetti"', '[moka]', '-minuto']).length === 3)
+check('multi-word city flagged', clash(['קפה ראשון לציון']).length === 1)
+check('negative inside an example flagged (phrase would block it)', clash(['בית קפה']).length === 1)
+check('generic intents not flagged', clash(['חינם', 'ירוק', 'מתכון', 'דרושים', 'green coffee beans', 'Veneto']).length === 0)
+check('substring of a word not flagged', clash(['mokador', 'ecmo', 'rocketship']).length === 0)
+check('only the clashing entries reported', clash(['חינם', 'Rocket', 'ירוק']).length === 1 && clash(['Rocket'])[0].includes('"Rocket"'))
+check('no examples = no warnings', neverNegativeClashes(['ECM'], []).length === 0)
+check('junk input never throws', neverNegativeClashes(null, nn).length === 0 && clash([7, null, '', '--']).length === 0 && neverNegativeClashes(['ECM'], null as unknown as string[]).length === 0)
 
 if (failures) { console.error(`\n${failures} FAILED`); Deno.exit(1) }
 console.log('\nall passed')
