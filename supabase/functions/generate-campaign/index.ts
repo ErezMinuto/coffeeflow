@@ -21,6 +21,7 @@ import { buildCampaignHtml, decodeDesign, DEFAULT_STYLE, isSpecialEdition, short
 import { generateSceneImage } from "./scene_image.ts";
 import { designBanner } from "./email_banner.ts";
 import { resolveCoffee } from "./resolve_products.ts";
+import { syncedOptedIn } from "./contact_sync.ts";
 
 // ── Config ──────────────────────────────────────────────────────────────────
 
@@ -2021,8 +2022,24 @@ async function handleSyncResendContacts(userId: string) {
 
   console.log(`Fetched ${allContacts.length} contacts from Resend in ${Date.now() - startedAt}ms (${page} pages)`);
 
-  // Build set of all Resend emails for cleanup
-  const resendEmails = new Set(allContacts.map((c: any) => (c.email || "").toLowerCase().trim()));
+  // Addresses already opted out here (unsubscribe, spam complaint, hard bounce).
+  // The sync never opts them back in (see contact_sync.ts); if this read fails,
+  // stop rather than upsert without it.
+  const optedOutHere = new Set<string>();
+  for (let from = 0; ; from += 1000) {
+    const { data: outRows, error: outErr } = await supabase
+      .from("marketing_contacts")
+      .select("email")
+      .eq("opted_in", false)
+      .order("id")
+      .range(from, from + 999);
+    if (outErr) {
+      console.error("sync: reading opted-out contacts failed:", outErr.message);
+      return err(500, `DB error reading opted-out contacts: ${outErr.message}`);
+    }
+    for (const r of outRows ?? []) if (r.email) optedOutHere.add(String(r.email).toLowerCase().trim());
+    if (!outRows || outRows.length < 1000) break;
+  }
 
   // 1. Bulk upsert all Resend contacts into Supabase in one call
   const rows = allContacts
@@ -2033,11 +2050,15 @@ async function handleSyncResendContacts(userId: string) {
         user_id:  userId,
         email,
         name:     [c.first_name, c.last_name].filter(Boolean).join(" ") || undefined,
-        opted_in: !c.unsubscribed,
+        opted_in: syncedOptedIn(!!c.unsubscribed, optedOutHere.has(email)),
         source:   "resend",
       };
     })
     .filter(Boolean);
+
+  // Subscribed in Resend but kept opted out here — reported so the owner can see it.
+  const keptOptedOut = allContacts.filter((c: any) =>
+    !c.unsubscribed && optedOutHere.has((c.email || "").toLowerCase().trim())).length;
 
   let synced = 0;
   let firstUpsertErr: string | null = null;
@@ -2105,8 +2126,8 @@ async function handleSyncResendContacts(userId: string) {
     if (!delErr && count) deleted += count;
   }
 
-  console.log(`Sync done: synced=${synced}, unsubscribed=${unsubscribed}, deleted=${deleted}, resend_total=${allContacts.length}`);
-  return ok({ ok: true, synced, unsubscribed, deleted, total: allContacts.length, upsertError: firstUpsertErr });
+  console.log(`Sync done: synced=${synced}, unsubscribed=${unsubscribed}, kept_opted_out=${keptOptedOut}, deleted=${deleted}, resend_total=${allContacts.length}`);
+  return ok({ ok: true, synced, unsubscribed, keptOptedOut, deleted, total: allContacts.length, upsertError: firstUpsertErr });
 }
 
 // ── Push Contacts to Resend ──────────────────────────────────────────────────
