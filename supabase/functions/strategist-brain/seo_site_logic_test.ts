@@ -1,5 +1,5 @@
 // deno run -A supabase/functions/strategist-brain/seo_site_logic_test.ts
-import { appendSection, carryOverSection, categoryTextShapeProblems, mergeEvidence, WIDE_DASH, PRICE_IN_TEXT, hasWideDash, faqProblems, numbersNotInCatalog, classifyUrl, cleanCategoryText, escAttr, insertLink, isSiteLink, proposalReason, seoProblems, visibleWords } from './seo_site_logic.ts'
+import { appendSection, carryOverSection, categoryTextShapeProblems, guidePageTextProblems, pageGuideWords, mergeEvidence, WIDE_DASH, PRICE_IN_TEXT, hasWideDash, faqProblems, numbersNotInCatalog, classifyUrl, cleanCategoryText, escAttr, insertLink, isSiteLink, proposalReason, seoProblems, visibleWords } from './seo_site_logic.ts'
 
 let failures = 0
 function check(name: string, ok: boolean, detail = '') {
@@ -138,6 +138,18 @@ check('check date kept between 7 and 90 days', proposalReason({ reason: 'a', exp
   check('growth is not checked below 150 current words', grown.length === 0)
   const tooLong = categoryTextShapeProblems(intro + body + '<p>' + 'מילה '.repeat(200) + '</p>', 246)
   check(`more than 20% longer than 246 words is refused: ${tooLong.join(' | ')}`, tooLong.some(p => p.includes('within 295')))
+}
+
+// ── a category page with a guide at the bottom takes only a short intro ──────
+{
+  const page = '<head><!-- TERM ID: 379 --><!-- CONTENT: ' + 'מילה '.repeat(873) + '--></head><body>…</body>'
+  check('guide words read from the theme marker', pageGuideWords(page) === 873, String(pageGuideWords(page)))
+  check('no marker → no guide', pageGuideWords('<head></head>') === 0)
+  const intro = '<p>' + 'מילה '.repeat(36).trim() + '</p>'
+  check('guide page: a 36-word intro paragraph is fine', guidePageTextProblems(intro, 873).length === 0)
+  check('guide page: a long text is refused', guidePageTextProblems('<p>' + 'מילה '.repeat(60) + '</p>', 873).some(p => p.includes('873-word guide')))
+  check('guide page: sections are refused', guidePageTextProblems(intro + '<h2>x</h2><p>y</p>', 873).some(p => p.includes('one paragraph only')))
+  check('small guide (under 150 words) → the usual rules apply', guidePageTextProblems('<p>' + 'מילה '.repeat(200) + '</p>', 100).length === 0)
 }
 
 if (failures) { console.error(`\n${failures} FAILED`); Deno.exit(1) }

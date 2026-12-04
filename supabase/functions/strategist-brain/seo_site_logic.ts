@@ -120,6 +120,28 @@ export const CATEGORY_TEXT_WORDS = { min: 120, max: 900 }
 export const CATEGORY_INTRO_WORDS = { min: 15, max: 50 }
 export const CATEGORY_TEXT_GROWTH = 1.2   // at most 20% longer than the text it replaces (above 150 words)
 
+/**
+ * A category page can carry a long guide at the bottom (a separate theme
+ * field; the theme marks it in the page as <!-- CONTENT: … -->). Then the
+ * category text only needs a short intro: anything longer repeats the guide
+ * (owner, 2026-12-04: פולי קפה had 246 words of text over an 873-word guide).
+ */
+export const GUIDE_MIN_WORDS = 150
+export function pageGuideWords(pageHtml: string): number {
+  const m = /<!--\s*CONTENT:([\s\S]*?)-->/.exec(String(pageHtml ?? ''))
+  return m ? visibleWords(m[1]) : 0
+}
+
+/** Problems with a category text for a page that already has a guide ([] = fine): one short paragraph only. */
+export function guidePageTextProblems(html: string, guideWords: number): string[] {
+  if (guideWords < GUIDE_MIN_WORDS) return []
+  const w = visibleWords(html)
+  const problems: string[] = []
+  if (w < CATEGORY_INTRO_WORDS.min || w > CATEGORY_INTRO_WORDS.max) problems.push(`this page already has a ${guideWords}-word guide at the bottom, so the category text is only the short intro above the products: write ${CATEGORY_INTRO_WORDS.min}-${CATEGORY_INTRO_WORDS.max} words (it has ${w}); improve the guide's topics there, not here`)
+  if (/<h2[\s>]/i.test(html) || (String(html).match(/<p>/gi) ?? []).length > 1) problems.push('one paragraph only (the guide below holds the sections)')
+  return problems
+}
+
 export function categoryTextShapeProblems(html: string, currentWords: number): string[] {
   const s = String(html ?? '').trim()
   const problems: string[] = []
