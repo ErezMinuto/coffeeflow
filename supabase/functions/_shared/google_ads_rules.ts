@@ -114,10 +114,58 @@ function blocksExample(neg: string[], ex: string[]): boolean {
   return neg.every(t => words.has(t))
 }
 
+// ── Arabica: a rule in CODE, not only in the row ────────────────────────────
+// Most Minuto beans are 100% arabica (owner, 2026-12-04). No negative keyword
+// may name arabica or block an arabica search, on any campaign, whatever the
+// ops_profile row says — so this holds even if the row is edited or missing.
+// google-ads-draft refuses such a negative; forbiddenNegatives reports it.
+
+// Stems searched for inside each token, so Hebrew prefixes ("בערביקה",
+// "והערביקה") and plurals still match. "arabic" alone (Arabic coffee) does not.
+const ARABICA_STEMS = /ערביק|ערבייק|ארביק|ארבייק|arabica|arabika/u
+// Searches a BROAD negative must not block. A negative blocks a search when
+// every one of its words is in it ("קפה" blocks "קפה ערביקה").
+const ARABICA_SEARCHES = [
+  'ערביקה', 'קפה ערביקה', 'פולי קפה ערביקה', 'פולי ערביקה', 'ערביקה 100%', 'קפה ערביקה 100%',
+  'arabica', 'arabica coffee', 'arabica coffee beans', 'arabica beans', '100% arabica',
+].map(tokens)
+
+/** Negatives that name arabica or would block an arabica search. Hard-coded,
+ *  independent of ops_profile. Non-strings and non-arrays are ignored. */
+export function arabicaNegatives(negatives: unknown): Array<{ negative: string; matches: string; group: string }> {
+  if (!Array.isArray(negatives)) return []
+  const out: Array<{ negative: string; matches: string; group: string }> = []
+  for (const n of negatives) {
+    if (typeof n !== 'string') continue
+    const nt = tokens(n)
+    if (!nt.length) continue
+    const named = nt.find(t => ARABICA_STEMS.test(t))
+    if (named) { out.push({ negative: n, matches: named, group: 'arabica' }); continue }
+    const blocked = ARABICA_SEARCHES.find(ex => blocksExample(nt, ex))
+    if (blocked) out.push({ negative: n, matches: blocked.join(' '), group: 'arabica' })
+  }
+  return out
+}
+
 /** The negatives the rules forbid, each with the example it hit: the negative
- *  names the example (containsSeq) or would block a search for it (blocksExample). [] when the
- *  row is missing or malformed (the prompt fallback covers that case). */
+ *  names the example (containsSeq) or would block a search for it (blocksExample). Always
+ *  includes arabicaNegatives (a rule in code); otherwise [] when the row is missing or
+ *  malformed (the prompt fallback covers that case). */
 export function forbiddenNegatives(negatives: unknown, value: unknown): Array<{ negative: string; matches: string; group: string }> {
+  // The arabica rule lives in code and applies even with no row.
+  // One hit per negative, in input order; the arabica hit wins over the row's.
+  const arabica = new Map(arabicaNegatives(negatives).map(h => [h.negative, h]))
+  const fromRow = new Map(forbiddenByRow(negatives, value).map(h => [h.negative, h]))
+  const out: Array<{ negative: string; matches: string; group: string }> = []
+  for (const n of Array.isArray(negatives) ? negatives : []) {
+    if (typeof n !== 'string') continue
+    const hit = arabica.get(n) ?? fromRow.get(n)
+    if (hit && !out.some(h => h.negative === n)) out.push(hit)
+  }
+  return out
+}
+
+function forbiddenByRow(negatives: unknown, value: unknown): Array<{ negative: string; matches: string; group: string }> {
   if (!Array.isArray(negatives) || !value || typeof value !== 'object' || Array.isArray(value)) return []
   const v = value as Record<string, unknown>
   const nn = v.never_negative
