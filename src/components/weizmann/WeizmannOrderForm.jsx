@@ -102,6 +102,8 @@ export default function WeizmannOrderForm() {
 
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
   const setLine = (id, patch) => setLines((ls) => ({ ...ls, [id]: { ...ls[id], ...patch } }));
+  // From the latest state, so fast repeated clicks are all counted.
+  const bump = (id, delta) => setLines((ls) => ({ ...ls, [id]: { ...ls[id], qty: Math.min(100, Math.max(0, (ls[id]?.qty || 0) + delta)) } }));
 
   async function submit(e) {
     e.preventDefault();
@@ -195,9 +197,9 @@ export default function WeizmannOrderForm() {
                   </select>
                 )}
                 <div className="wz-qty">
-                  <button type="button" aria-label="פחות" onClick={() => setLine(p.product_id, { qty: Math.max(0, (l.qty || 0) - 1) })}>−</button>
+                  <button type="button" aria-label="פחות" onClick={() => bump(p.product_id, -1)}>−</button>
                   <span aria-live="polite">{l.qty || 0}</span>
-                  <button type="button" aria-label="עוד" onClick={() => setLine(p.product_id, { qty: Math.min(100, (l.qty || 0) + 1) })}>+</button>
+                  <button type="button" aria-label="עוד" onClick={() => bump(p.product_id, 1)}>+</button>
                 </div>
               </div>
             );
