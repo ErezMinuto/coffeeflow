@@ -37,6 +37,8 @@ import {
   getRecentCannibalizationConflicts,
 } from '../seo-agent/db.ts'
 import { validateNewTask } from '../seo-agent/taskValidation.ts'
+import { fetchConversionSetup, type ConversionSetup } from '../seo-agent/services/conversionSetup.ts'
+import { formatConversionBasis } from './conversion_basis.ts'
 import { detectWpPublishTransitions } from '../seo-agent/wpPublishDetector.ts'
 import {
   checkCannibalizationForQueue,
@@ -230,6 +232,7 @@ serve(async (req: Request): Promise<Response> => {
       calendar,
       storyLock,
       priorConflicts,
+      conversionSetup,
     ] = await Promise.all([
       // Housekeeping (side-effecting / strategist-input) — guarded so a
       // single failure degrades gracefully instead of killing the cycle.
@@ -310,6 +313,11 @@ serve(async (req: Request): Promise<Response> => {
       // planning runs as it did before.
       getRecentCannibalizationConflicts(supabase, ninetyDaysAgo, 60)
         .catch((e: any) => { console.warn(`[organic-orchestrator] conflict history fetch failed: ${e?.message ?? e}`); return [] }),
+      // How the paid conversion counts are measured (which purchase action each
+      // campaign counts, double counting). Non-fatal: a failure tells the
+      // strategist the counts are unverified instead of killing the cycle.
+      fetchConversionSetup(supabase)
+        .catch((e: any): { error: string } => { console.warn(`[organic-orchestrator] conversion setup fetch failed: ${e?.message ?? e}`); return { error: String(e?.message ?? e) } }),
     ])
     const blockedKeywords: BlockedKeyword[] = collectBlockedKeywords(priorConflicts)
 
@@ -381,6 +389,7 @@ serve(async (req: Request): Promise<Response> => {
       learnings,
       paidKeywords,
       searchTerms,
+      conversionSetup,
       organicPosts,
       paidAds,
       vocInsights,
@@ -1341,6 +1350,7 @@ function buildStrategistUserMessage(args: {
   learnings:       Array<{ id: string; scope: string; insight: string; created_at: string }>
   paidKeywords:    Array<{ keyword: string; match_type: string | null; impressions: number; clicks: number; cost_ils: number; conversions: number; conv_value: number; ctr: number; cost_per_conv: number | null }>
   searchTerms:     Array<{ search_term: string; triggering_keyword: string | null; impressions: number; clicks: number; conversions: number; cost_ils: number }>
+  conversionSetup: ConversionSetup | { error: string }
   organicPosts:    Array<{ post_id: string; post_type: string | null; message: string | null; created_at: string; impressions: number; engagement_rate: number; likes: number; comments: number; shares: number; saves: number }>
   paidAds:         Array<{ ad_id: string; campaign_id: string | null; impressions: number; clicks: number; spend_ils: number; conversions: number; cost_per_conv: number | null }>
   vocInsights:     Array<{ pattern: string; real_meaning: string | null; customer_stage: string | null; product_context: string | null; frequency: number; example_phrases: unknown }>
@@ -1358,7 +1368,7 @@ function buildStrategistUserMessage(args: {
   blockedKeywords: BlockedKeyword[]
 }): string {
   const { focus, snapshot, recentTasks, recentIgCaptions, blogPosts, catalog, inventoryAlerts, learnings,
-          paidKeywords, searchTerms, organicPosts, paidAds, vocInsights, keywordOpportunities, marketResearch,
+          paidKeywords, searchTerms, conversionSetup, organicPosts, paidAds, vocInsights, keywordOpportunities, marketResearch,
           ga4LandingPages, industryInsights, aiVisibility, customerSegments, competitorIntel, postFollowback,
           calendar, brandIndex, storyLock, blockedKeywords } = args
 
@@ -1536,6 +1546,8 @@ Actual search terms users typed (what's reaching ads):
 ${searchTerms.length === 0 ? '  (no search term data)' : searchTerms.map(t =>
   `  "${t.search_term}" → triggered by "${t.triggering_keyword ?? '-'}" — conv:${t.conversions.toFixed(1)} clicks:${t.clicks}`,
 ).join('\n')}
+
+${formatConversionBasis(conversionSetup)}
 
 === META ORGANIC + ADS — SOCIAL SIGNALS (last 30d) ===
 
