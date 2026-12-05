@@ -10,6 +10,8 @@ The quote and the tax invoice are **real MFlow documents**.
 - Sale notes keep the layout Minuto already uses: name / mobile / "מכון ויצמן, הרצל 234 רחובות" + building, floor, room / "הזמנת רכש N".
 - Below ₪300 the order gets one line of the MFlow product **"משלוח"** (`972225`) at ₪30.
 - Prices are MFlow's own product prices (cached in `weizmann_catalog`, refreshed from the staff page).
+- Capsules: ₪18 a pack, **₪16 a pack once the order has 10+ capsule packs across all capsule types together** (`bulk_group` / `bulk_min_qty` / `bulk_price` on `weizmann_catalog`).
+- The tax invoice is emailed by **MFlow's own "send to email" button** (to the email on the MFlow customer profile). MFlow's API cannot press it, so staff press it in MFlow and click "נשלחה" on the staff page. CoffeeFlow does not email invoices.
 - A PO is attached to a quote automatically only when it has a PO number, exactly one open quote has the same total,
   and the requester's name is on the PO. Anything else waits for a person.
 - The tax invoice is issued only by a staff click (two-step confirm). MFlow refuses a second tax invoice on the same sale.
@@ -21,7 +23,7 @@ The quote and the tax invoice are **real MFlow documents**.
 | 1 | Requester | Fills `/weizmann` (public). Only `@weizmann.ac.il` addresses. Gets a confirm link by email. |
 | 2 | Automatic | The click creates the MFlow quotation (`POST /api/v3/sells/create`, `doc_type: quotation`) and emails its PDF link. |
 | 3 | Automatic / staff | The PO PDF arrives (Gmail script or upload on `/weizmann-orders`). Claude reads PO number, total, requester; the matcher attaches it or queues it for review. |
-| 4 | Staff | "הפקת חשבונית מס" converts the quotation (`PUT /api/v3/sells/update/{id}` with `converting_doc: true, doc_type: tax_invoice`), adds the PO number to the notes, emails the invoice PDF link. |
+| 4 | Staff | "הפקת חשבונית מס" converts the quotation (`PUT /api/v3/sells/update/{id}` with `converting_doc: true, doc_type: tax_invoice`) and adds the PO number to the notes. Then staff open the invoice in MFlow, press "שליחה למייל", and click "נשלחה" on the staff page. |
 | 5 | Staff | Packer enters their name + tracking number → order is `shipped`. |
 
 Statuses: `pending_confirm → creating_quote → quote_sent → po_received → invoicing → invoiced → shipped` (or `cancelled`, `failed`).
@@ -43,7 +45,7 @@ Statuses: `pending_confirm → creating_quote → quote_sent → po_received →
 | `MFLOW_PUBLIC_KEY`, `MFLOW_SECRET_KEY` | yes | already set for `stock-update` |
 | `RESEND_API_KEY`, `ANTHROPIC_API_KEY` | yes | already set |
 | `WEIZMANN_PO_INGEST_SECRET` | for the Gmail script | any long random string; the same value goes into the script's properties |
-| `WEIZMANN_FORM_URL` | no | default `https://coffeeflow-neon.vercel.app/weizmann`; the confirm link points here |
+| `WEIZMANN_FORM_URL` | no | default `https://coffeeflow-thaf.vercel.app/weizmann`; the confirm link points here |
 | `WEIZMANN_PO_EMAIL` | no | address requesters send POs to (default `info@minuto.co.il`) |
 
 ## Gmail → PO intake (Google Apps Script)

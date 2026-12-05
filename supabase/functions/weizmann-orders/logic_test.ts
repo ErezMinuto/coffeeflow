@@ -1,6 +1,6 @@
 import { assert, assertEquals } from "https://deno.land/std@0.168.0/testing/asserts.ts";
 import {
-  type CatalogRow, convertBody, findDoc, isWeizmannEmail, matchPo, mflowDate, normalisePhone, normalisePoNumber,
+  applyBulkPricing, type CatalogRow, convertBody, findDoc, isWeizmannEmail, matchPo, mflowDate, normalisePhone, normalisePoNumber,
   quoteBody, sellNotes, SHIPPING_PRODUCT_ID, totals, validateRequest, WEIZMANN_CONTACT_ID,
 } from "./logic.ts";
 
@@ -146,4 +146,38 @@ Deno.test("normalisePoNumber: digits only, sane length", () => {
   assertEquals(normalisePoNumber(82600889), "82600889");
   assertEquals(normalisePoNumber("12"), null);
   assertEquals(normalisePoNumber(null), null);
+});
+
+Deno.test("capsules: ₪16 from 10 packs across all capsule types together, else ₪18", () => {
+  const caps = (id: number): CatalogRow => ({
+    product_id: id, name: `caps ${id}`, active: true, product_type: "single", unit_id: 370, tax_id: null,
+    variations: [{ variation_id: null, name: "", price_inc_tax: 18 }], bulk_group: "capsules", bulk_min_qty: 10, bulk_price: 16,
+  });
+  const cat = [...catalog, caps(952674), caps(952673), caps(952671)];
+  const order = (a: number, b: number, c: number) => validateRequest({ ...good, items: [
+    ...(a ? [{ product_id: 952674, variation_id: null, qty: a }] : []),
+    ...(b ? [{ product_id: 952673, variation_id: null, qty: b }] : []),
+    ...(c ? [{ product_id: 952671, variation_id: null, qty: c }] : []),
+    { product_id: 951915, variation_id: 2416768, qty: 1 },
+  ] }, cat);
+  const r1 = order(4, 3, 3);              // 10 packs together → ₪16 each
+  assert(r1.ok);
+  if (r1.ok) {
+    assertEquals(r1.value.items.filter(i => i.product_id !== 951915).map(i => i.unit_price), [16, 16, 16]);
+    assertEquals(r1.value.items.find(i => i.product_id === 951915)!.unit_price, 59);   // coffee untouched
+    assertEquals(r1.value.subtotal, 10 * 16 + 59);
+  }
+  const r2 = order(4, 3, 2);              // 9 packs → ₪18
+  assert(r2.ok);
+  if (r2.ok) assertEquals(r2.value.items.filter(i => i.product_id !== 951915).map(i => i.unit_price), [18, 18, 18]);
+  const r3 = order(10, 0, 0);             // one type alone reaching 10 also counts
+  assert(r3.ok);
+  if (r3.ok) assertEquals(r3.value.items[0].unit_price, 16);
+});
+
+Deno.test("applyBulkPricing never raises a price", () => {
+  const row: CatalogRow = { product_id: 7, name: "x", active: true, product_type: "single", unit_id: 370, tax_id: null,
+    variations: [{ variation_id: null, name: "", price_inc_tax: 10 }], bulk_group: "g", bulk_min_qty: 1, bulk_price: 12 };
+  const out = applyBulkPricing([{ product_id: 7, variation_id: null, name: "x", variation_name: null, qty: 5, unit_price: 10 }], [row]);
+  assertEquals(out[0].unit_price, 10);
 });

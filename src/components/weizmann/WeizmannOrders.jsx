@@ -66,7 +66,7 @@ function InvoiceButton({ order, onDone }) {
     setBusy(true);
     try {
       const r = await call('issue_invoice', { order_id: order.id });
-      toast.success(`חשבונית מס${r.invoice_no ? ` ${r.invoice_no}` : ''} הופקה ונשלחה`);
+      toast.success(`חשבונית מס${r.invoice_no ? ` ${r.invoice_no}` : ''} הופקה. עכשיו יש לשלוח אותה מ־MFlow`);
       onDone();
     } catch (e) { toast.error(e.message); onDone(); }
     setBusy(false); setArmed(false);
@@ -77,6 +77,25 @@ function InvoiceButton({ order, onDone }) {
       <span>להפיק ב־MFlow חשבונית על {shekel(order.total)} (הז״ר {order.po_number})?</span>
       <button className="btn btn-primary btn-small" disabled={busy} onClick={go}>{busy ? 'מפיק…' : 'כן, להפיק'}</button>
       <button className="btn btn-small" disabled={busy} onClick={() => setArmed(false)}>ביטול</button>
+    </span>
+  );
+}
+
+// MFlow's API cannot press its own "send to email" (it mails the customer-profile
+// address), so a person presses it in MFlow and confirms here.
+function InvoiceSent({ order, onDone }) {
+  const [busy, setBusy] = useState(false);
+  async function mark() {
+    setBusy(true);
+    try { await call('mark_invoice_sent', { order_id: order.id }); toast.success('סומן: החשבונית נשלחה מ־MFlow'); onDone(); }
+    catch (e) { toast.error(e.message); }
+    setBusy(false);
+  }
+  return (
+    <span className="wz-send">
+      <Tag tone="danger">לשלוח מ־MFlow</Tag>
+      <span className="meta">חשבונית {order.invoice_doc_no || ''}: לפתוח ב־MFlow וללחוץ "שליחה למייל"</span>
+      <button className="btn btn-small" disabled={busy} onClick={mark}>נשלחה</button>
     </span>
   );
 }
@@ -173,6 +192,7 @@ export default function WeizmannOrders() {
 
   const count = (s) => orders.filter((o) => o.status === s).length;
   const openOrders = orders.filter((o) => o.status === 'quote_sent');
+  const toSend = orders.filter((o) => ['invoiced', 'shipped'].includes(o.status) && o.invoice_doc_no && !o.invoice_sent_at).length;
 
   return (
     <div className="page wz-page">
@@ -189,6 +209,7 @@ export default function WeizmannOrders() {
       <div className="kpis">
         <Kpi label="ממתינות להז״ר" value={count('quote_sent')} />
         <Kpi label="מוכנות לחשבונית" value={count('po_received')} />
+        <Kpi label="חשבוניות לשליחה מ־MFlow" value={toSend} />
         <Kpi label="לאריזה" value={count('invoiced')} />
         <Kpi label="הז״ר לשיוך ידני" value={pos.length} />
       </div>
@@ -216,7 +237,10 @@ export default function WeizmannOrders() {
                   <td>{o.building} · {o.floor} · {o.room}</td>
                   <td className="num">{o.quote_doc_url ? <a href={o.quote_doc_url} target="_blank" rel="noreferrer">{o.quote_doc_no || 'PDF'}</a> : (o.quote_doc_no || '—')}</td>
                   <td className="num">{o.po_number || '—'}</td>
-                  <td className="num">{o.invoice_doc_url ? <a href={o.invoice_doc_url} target="_blank" rel="noreferrer">{o.invoice_doc_no || 'PDF'}</a> : (o.invoice_doc_no || '—')}</td>
+                  <td className="num">{o.invoice_doc_url ? <a href={o.invoice_doc_url} target="_blank" rel="noreferrer">{o.invoice_doc_no || 'PDF'}</a> : (o.invoice_doc_no || '—')}
+                    {o.invoice_doc_no && (o.invoice_sent_at
+                      ? <div className="meta">נשלחה {day(o.invoice_sent_at)}</div>
+                      : ['invoiced', 'shipped'].includes(o.status) && <InvoiceSent order={o} onDone={load} />)}</td>
                   <td className="num">{shekel(o.total)}</td>
                   <td>{o.packed_by || '—'}</td>
                   <td className="num" dir="ltr">{o.tracking_number || '—'}</td>

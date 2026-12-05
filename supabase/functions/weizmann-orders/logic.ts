@@ -22,6 +22,11 @@ export interface CatalogRow {
   unit_id: number | null
   tax_id: number | null
   variations: CatalogVariation[]
+  // Bulk price: every product in bulk_group costs bulk_price once the order
+  // holds bulk_min_qty or more units of that group (all its products together).
+  bulk_group?: string | null
+  bulk_min_qty?: number | null
+  bulk_price?: number | null
 }
 export interface OrderItem {
   product_id: number
@@ -102,10 +107,28 @@ export function validateRequest(input: RequestInput, catalog: CatalogRow[]): { o
   }
   if (items.length === 0) errors.push('items')
   if (errors.length) return { ok: false, errors: [...new Set(errors)] }
+  const priced = applyBulkPricing(items, catalog)
   return {
     ok: true,
-    value: { requester_name, requester_phone: phone!, requester_email, building, floor, room, items, ...totals(items) },
+    value: { requester_name, requester_phone: phone!, requester_email, building, floor, room, items: priced, ...totals(priced) },
   }
+}
+
+/** Capsules: ₪16 instead of ₪18 from 10 packs across all capsule types (bulk_group). Never raises a price. */
+export function applyBulkPricing(items: OrderItem[], catalog: CatalogRow[]): OrderItem[] {
+  const byId = new Map(catalog.map(c => [c.product_id, c]))
+  const groupQty = new Map<string, number>()
+  for (const i of items) {
+    const g = byId.get(i.product_id)?.bulk_group
+    if (g) groupQty.set(g, (groupQty.get(g) ?? 0) + i.qty)
+  }
+  return items.map(i => {
+    const c = byId.get(i.product_id)
+    const price = Number(c?.bulk_price)
+    if (!c?.bulk_group || !(price > 0) || !c.bulk_min_qty) return i
+    if ((groupQty.get(c.bulk_group) ?? 0) < c.bulk_min_qty || price >= i.unit_price) return i
+    return { ...i, unit_price: price }
+  })
 }
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')

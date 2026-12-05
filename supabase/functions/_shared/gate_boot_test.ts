@@ -111,6 +111,7 @@ export const GATES: Record<string, { cases: Case[]; preflight?: boolean; env?: R
       { name: 'po_ingest from the Gmail script', headers: { 'x-po-ingest-secret': 'test-ingest-secret' }, body: { action: 'po_ingest', data: '' }, allow: ALL },
       { name: 'issue_invoice', body: { action: 'issue_invoice', order_id: 'x' }, allow: ['employee', 'schedule_manager', 'admin'] },
       { name: 'mark_shipped', body: { action: 'mark_shipped', order_id: 'x', tracking_number: 'T', packed_by: 'P' }, allow: ['employee', 'schedule_manager', 'admin'] },
+      { name: 'mark_invoice_sent', body: { action: 'mark_invoice_sent', order_id: 'x' }, allow: ['employee', 'schedule_manager', 'admin'] },
       { name: 'refresh_catalog', body: { action: 'refresh_catalog' }, allow: ['employee', 'schedule_manager', 'admin', 'service'] },
     ],
   },
