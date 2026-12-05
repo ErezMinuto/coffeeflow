@@ -20,6 +20,7 @@
  *   assign_po      {po_id, order_id}       → a person settles a PO the matcher could not
  *   ignore_po      {po_id}
  *   issue_invoice  {order_id}              → MFlow converts the quote into a tax invoice
+ *   mark_invoice_sent {order_id}           → staff pressed MFlow's own "send to email"
  *   mark_shipped   {order_id, tracking_number, packed_by}
  *   cancel         {order_id}
  *   po_file_url    {po_id}                 → short-lived signed URL of the PO PDF
@@ -44,7 +45,7 @@ const SUPA_URL      = Deno.env.get("SUPABASE_URL") ?? "";
 const SUPA_KEY      = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 const ANTHROPIC_KEY = Deno.env.get("ANTHROPIC_API_KEY") ?? "";
 const INGEST_SECRET = Deno.env.get("WEIZMANN_PO_INGEST_SECRET") ?? "";
-const FORM_URL      = (Deno.env.get("WEIZMANN_FORM_URL") ?? "https://coffeeflow-neon.vercel.app/weizmann").replace(/\/+$/, "");
+const FORM_URL      = (Deno.env.get("WEIZMANN_FORM_URL") ?? "https://coffeeflow-thaf.vercel.app/weizmann").replace(/\/+$/, "");
 const PO_EMAIL      = Deno.env.get("WEIZMANN_PO_EMAIL") ?? "info@minuto.co.il";
 const BUCKET        = "weizmann-po";
 
@@ -61,7 +62,7 @@ const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
 
 const PUBLIC_ACTIONS = new Set(["catalog", "request", "confirm"]);
-const STAFF_ACTIONS  = new Set(["po_ingest", "assign_po", "ignore_po", "issue_invoice", "mark_shipped", "cancel", "po_file_url", "refresh_catalog"]);
+const STAFF_ACTIONS  = new Set(["po_ingest", "assign_po", "ignore_po", "issue_invoice", "mark_invoice_sent", "mark_shipped", "cancel", "po_file_url", "refresh_catalog"]);
 
 // ── MFlow: 30 req/min with a penalty cooldown, so keep a 2.2 s gap ──────────
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -123,7 +124,10 @@ async function handleCatalog(supabase: Supa) {
   const rows = (await loadCatalog(supabase)).filter((r) => r.active && r.variations.some((v) => v.price_inc_tax > 0));
   return json({
     ok: true,
-    products: rows.map((r) => ({ product_id: r.product_id, name: r.name, variations: r.variations.filter((v) => v.price_inc_tax > 0) })),
+    products: rows.map((r) => ({
+      product_id: r.product_id, name: r.name, variations: r.variations.filter((v) => v.price_inc_tax > 0),
+      bulk_group: r.bulk_group ?? null, bulk_min_qty: r.bulk_min_qty ?? null, bulk_price: r.bulk_price != null ? Number(r.bulk_price) : null,
+    })),
   });
 }
 
@@ -349,17 +353,20 @@ async function handleIssueInvoice(supabase: Supa, log: Logger, body: Record<stri
     invoiced_at: new Date().toISOString(), invoiced_by: userId, last_error: null, updated_at: new Date().toISOString(),
   }).eq("id", id);
 
-  const sent = await sendOwnerEmail({
-    to: o.requester_email,
-    fromName: "מינוטו קפה",
-    subject: `חשבונית מס ממינוטו קפה${doc?.no ? ` מספר ${doc.no}` : ""} · הזמנת רכש ${o.po_number}`,
-    html: emailShell(
-      `<p>שלום ${esc(o.requester_name)},</p><p>מצורפת חשבונית המס עבור הזמנת רכש ${esc(o.po_number)}, על סך ${shekel(o.total)}.</p>` +
-      (doc?.url ? button(doc.url, "לחשבונית המס (PDF)") : "") + `<p>ההזמנה בדרך לאריזה ונעדכן כשתצא למשלוח.</p>`,
-    ),
-  });
-  log.info("invoice.issued", "MFlow tax invoice issued", { order_id: id, doc_no: doc?.no, has_url: !!doc?.url, email: sent });
-  return json({ ok: true, invoice_no: doc?.no ?? null, invoice_url: doc?.url ?? null, email: sent });
+  // The invoice is emailed by MFlow's own "send to email" button, to the email on
+  // the MFlow customer profile (Erez, 2026-12-05). The API cannot press it, so the
+  // staff page asks for it and records it with mark_invoice_sent.
+  log.info("invoice.issued", "MFlow tax invoice issued", { order_id: id, doc_no: doc?.no, has_url: !!doc?.url });
+  return json({ ok: true, invoice_no: doc?.no ?? null, invoice_url: doc?.url ?? null });
+}
+
+async function handleMarkInvoiceSent(supabase: Supa, log: Logger, body: Record<string, unknown>, userId: string) {
+  const { data } = await supabase.from("weizmann_orders")
+    .update({ invoice_sent_at: new Date().toISOString(), invoice_sent_by: userId, updated_at: new Date().toISOString() })
+    .eq("id", String(body.order_id ?? "")).in("status", ["invoiced", "shipped"]).is("invoice_sent_at", null).select("id").maybeSingle();
+  if (!data) return json({ ok: false, error: "no issued invoice waiting to be sent on this order" }, 409);
+  log.info("invoice.sent_marked", "staff sent the invoice from MFlow", { order_id: data.id });
+  return json({ ok: true });
 }
 
 async function handleMarkShipped(supabase: Supa, log: Logger, body: Record<string, unknown>, userId: string) {
@@ -452,6 +459,7 @@ serve(async (req) => {
       case "ignore_po":       await supabase.from("weizmann_pos").update({ status: "ignored" }).eq("id", String(body.po_id ?? "")).neq("status", "matched");
                               res = json({ ok: true }); break;
       case "issue_invoice":   res = await handleIssueInvoice(supabase, log, body, userId!); break;
+      case "mark_invoice_sent": res = await handleMarkInvoiceSent(supabase, log, body, userId!); break;
       case "mark_shipped":    res = await handleMarkShipped(supabase, log, body, userId!); break;
       case "cancel":          res = await handleCancel(supabase, log, body); break;
       case "po_file_url":     res = await handlePoFileUrl(supabase, body); break;

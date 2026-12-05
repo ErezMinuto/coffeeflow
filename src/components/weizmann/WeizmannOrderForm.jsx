@@ -9,8 +9,8 @@ import './weizmann.css';
 const SHIPPING_FEE = 30;
 const FREE_SHIPPING_FROM = 300;
 const shekel = (n) => `₪${Number(n).toLocaleString('he-IL', { maximumFractionDigits: 2 })}`;
-// "330 גר - לא לטחון, יש לי מטחנה - פולים שלמים" → "לא לטחון, יש לי מטחנה - פולים שלמים"
-const grindLabel = (name) => String(name || '').replace(/^\s*\d+\s*גר(ם)?\s*-\s*/, '');
+// "330 גר - לא לטחון, …" / "1320 - לאספרסו" → the grind alone
+const grindLabel = (name) => String(name || '').replace(/^\s*\d+\s*(גר(ם)?)?\s*-\s*/, '');
 
 const FIELD_ERRORS = {
   name: 'יש למלא שם מלא',
@@ -80,12 +80,21 @@ export default function WeizmannOrderForm() {
     });
   }, [token]);
 
+  // Units per bulk group (capsules: all types together), for the bulk price.
+  const groupQty = useMemo(() => {
+    const m = {};
+    (products || []).forEach((p) => { if (p.bulk_group) m[p.bulk_group] = (m[p.bulk_group] || 0) + (lines[p.product_id]?.qty || 0); });
+    return m;
+  }, [products, lines]);
+  const unitPrice = (p, v) => (p.bulk_group && p.bulk_price > 0 && p.bulk_min_qty && (groupQty[p.bulk_group] || 0) >= p.bulk_min_qty && p.bulk_price < v.price_inc_tax
+    ? p.bulk_price : v.price_inc_tax);
   const chosen = useMemo(() => (products || []).flatMap((p) => {
     const l = lines[p.product_id];
     if (!l || !(l.qty > 0)) return [];
     const v = p.variations.find((x) => x.variation_id === l.variation_id) || p.variations[0];
-    return [{ product_id: p.product_id, variation_id: v.variation_id, qty: l.qty, price: v.price_inc_tax }];
-  }), [products, lines]);
+    return [{ product_id: p.product_id, variation_id: v.variation_id, qty: l.qty, price: unitPrice(p, v) }];
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [products, lines, groupQty]);
   const subtotal = chosen.reduce((s, i) => s + i.qty * i.price, 0);
   const shipping = subtotal > 0 && subtotal < FREE_SHIPPING_FROM ? SHIPPING_FEE : 0;
 
@@ -175,7 +184,10 @@ export default function WeizmannOrderForm() {
               <div key={p.product_id} className={`wz-prod${l.qty > 0 ? ' on' : ''}`}>
                 <div className="wz-prod-name">
                   <b>{p.name}</b>
-                  <span>{shekel(v.price_inc_tax)}</span>
+                  {unitPrice(p, v) < v.price_inc_tax
+                    ? <span><s>{shekel(v.price_inc_tax)}</s> {shekel(unitPrice(p, v))}</span>
+                    : <span>{shekel(v.price_inc_tax)}</span>}
+                  {p.bulk_price > 0 && p.bulk_min_qty && <span className="wz-bulk">{shekel(p.bulk_price)} לחבילה מ־{p.bulk_min_qty} חבילות קפסולות (כל הסוגים יחד)</span>}
                 </div>
                 {p.variations.length > 1 && (
                   <select aria-label={`סוג טחינה ל${p.name}`} value={l.variation_id ?? ''} onChange={(e) => setLine(p.product_id, { variation_id: Number(e.target.value) })}>
