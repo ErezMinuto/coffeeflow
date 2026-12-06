@@ -16,6 +16,7 @@ const SECRET = "whsec_" + btoa(String.fromCharCode(...SECRET_BYTES));
 Deno.env.set("SUPABASE_URL", `http://localhost:${PORT_DB}`);
 Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", "test-service-role");
 Deno.env.set("RESEND_WEBHOOK_SECRET", SECRET);
+Deno.env.set("RESEND_API_KEY", "re_test");
 
 // ── the fake backend ────────────────────────────────────────────────────────
 
@@ -26,6 +27,10 @@ let rpcCalls: string[] = [];
 let campaignWrites = 0;
 let sentLookups = new Map<string, number>();
 let contactUpdates: string[] = [];
+// ops_profile 'resend_optout_mirror' row (undefined = no row) and the calls
+// the handler made to api.resend.com (stubbed below, never the real API).
+let optoutCfg: unknown = undefined;
+let resendCalls: string[] = [];
 
 function reset() {
   campaign = { id: CAMPAIGN_ID, open_count: 0, click_count: 0, bounce_count: 0 };
@@ -34,7 +39,21 @@ function reset() {
   campaignWrites = 0;
   sentLookups = new Map();
   contactUpdates = [];
+  optoutCfg = undefined;
+  resendCalls = [];
 }
+
+const realFetch = globalThis.fetch;
+globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+  const url = String(input instanceof Request ? input.url : input);
+  if (url.startsWith("https://api.resend.com/")) {
+    const method = init?.method ?? "GET";
+    resendCalls.push(`${method} ${url.replace("https://api.resend.com", "")}`);
+    const body = method === "GET" ? { object: "contact", unsubscribed: false } : { id: "c1" };
+    return Promise.resolve(json(body));
+  }
+  return realFetch(input, init);
+}) as typeof fetch;
 
 const jitter = () => new Promise(r => setTimeout(r, Math.random() * 15));
 const json = (body: unknown, status = 200) =>
@@ -94,6 +113,13 @@ Deno.serve({ port: PORT_DB, onListen() {} }, async (req) => {
     }
     return json(req.headers.get("accept")?.includes("object") ? campaign : [campaign]);
   }
+  if (url.pathname === "/rest/v1/ops_profile" && req.method === "GET") {
+    const row = optoutCfg === undefined ? null : { value: optoutCfg };
+    const wantsObject = req.headers.get("accept")?.includes("vnd.pgrst.object") ?? false;
+    if (wantsObject) return row ? json(row) : json({ code: "PGRST116", message: "no rows" }, 406);
+    return json(row ? [row] : []);
+  }
+  if (url.pathname === "/rest/v1/system_logs") return new Response(null, { status: 201 });
   if (url.pathname === "/rest/v1/marketing_contacts") {
     if (req.method === "PATCH") contactUpdates.push((p.get("email") ?? "").replace(/^eq\./, ""));
     return json([]);
@@ -186,6 +212,36 @@ function check(name: string, ok: boolean, detail = "") {
   reset();
   await webhook("email.bounced", "sent-b2", { bounce: { type: "Transient", message: "mailbox full" } });
   check("Transient bounce keeps the address", contactUpdates.length === 0, contactUpdates.join(","));
+}
+
+{
+  // Resend opt-out mirror (ops_profile 'resend_optout_mirror').
+  reset();
+  await webhook("email.complained", "sent-c1");
+  check("complaint opts out locally", contactUpdates.length === 1, contactUpdates.join(","));
+  check("no ops_profile row: Resend untouched", resendCalls.length === 0, resendCalls.join(","));
+
+  reset();
+  optoutCfg = { enabled: true, dry_run: true };
+  await webhook("email.complained", "sent-c2");
+  check("dry run: reads the contact, writes nothing",
+    resendCalls.join(",") === "GET /contacts/a%40example.com", resendCalls.join(","));
+
+  reset();
+  optoutCfg = { enabled: true, dry_run: false };
+  await webhook("email.bounced", "sent-b3", { bounce: { type: "Permanent", message: "no such user" } });
+  check("live, hard bounce: reads then PATCHes the Resend contact",
+    resendCalls.join(",") === "GET /contacts/a%40example.com,PATCH /contacts/a%40example.com", resendCalls.join(","));
+
+  reset();
+  optoutCfg = { enabled: true, dry_run: false };
+  await webhook("email.bounced", "sent-b4", { bounce: { type: "Transient", message: "mailbox full" } });
+  check("live, transient bounce: Resend untouched", resendCalls.length === 0, resendCalls.join(","));
+
+  reset();
+  optoutCfg = { enabled: false, dry_run: false };
+  await webhook("email.complained", "sent-c3");
+  check("enabled:false: Resend untouched", resendCalls.length === 0, resendCalls.join(","));
 }
 
 console.log(failures === 0 ? "\nall passed" : `\n${failures} failed`);
