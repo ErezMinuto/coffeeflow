@@ -59,8 +59,64 @@ function Confirm({ token }) {
   );
 }
 
+// The quote email's private link (?po=…): the requester uploads their PO here.
+function PoUpload({ token }) {
+  const [file, setFile] = useState(null);
+  const [state, setState] = useState({ phase: 'idle' });
+  async function send(e) {
+    e.preventDefault();
+    if (!file) return;
+    if (file.type !== 'application/pdf') { setState({ phase: 'error', code: 'not_pdf' }); return; }
+    if (file.size > 10 * 1024 * 1024) { setState({ phase: 'error', code: 'bad_file' }); return; }
+    setState({ phase: 'sending' });
+    const data = await new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result).split(',')[1] || '');
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(file);
+    }).catch(() => null);
+    if (!data) { setState({ phase: 'error', code: 'bad_file' }); return; }
+    const { data: res, error } = await supabase.functions.invoke('weizmann-orders', { body: { action: 'po_upload', token, filename: file.name, data } });
+    let body = res;
+    if (!body && error?.context?.json) { try { body = await error.context.json(); } catch { /* none */ } }
+    if (body?.ok) setState({ phase: 'done', matched: body.matched, already: body.already });
+    else setState({ phase: 'error', code: body?.error || 'error' });
+  }
+  const msg = {
+    not_pdf: 'יש להעלות קובץ PDF.',
+    bad_file: 'הקובץ גדול מדי או פגום. אפשר לנסות קובץ PDF עד 10MB.',
+    bad_token: 'הקישור לא תקין. אפשר לשלוח את הזמנת הרכש ל־info@minuto.co.il.',
+    closed: 'ההזמנה הזו כבר לא ממתינה להזמנת רכש. לשאלות: info@minuto.co.il.',
+    rate_limited: 'הועלו כבר כמה קבצים להזמנה הזו. נבדוק אותם ונחזור אליך.',
+    duplicate_other: 'הקובץ הזה כבר הועלה עבור הזמנה אחרת.',
+    error: 'ההעלאה לא הצליחה. אפשר לנסות שוב או לשלוח את הקובץ ל־info@minuto.co.il.',
+  };
+  return (
+    <div className="wz-public">
+      <form className="wz-panel" onSubmit={send}>
+        <h1>העלאת הזמנת רכש · מינוטו</h1>
+        {state.phase === 'done' ? (
+          state.already ? <p className="wz-ok">הזמנת הרכש כבר התקבלה. תודה!</p>
+          : state.matched ? <p className="wz-ok">הזמנת הרכש התקבלה ושויכה להצעת המחיר. נעדכן כשההזמנה תצא למשלוח.</p>
+          : <p>קיבלנו את הקובץ. נבדוק אותו מול הצעת המחיר ונחזור אליך אם צריך משהו נוסף.</p>
+        ) : (
+          <>
+            <p className="wz-sub">יש לבחור את קובץ הזמנת הרכש (PDF) שהופק עבור הצעת המחיר.</p>
+            <label htmlFor="wz-po-file">קובץ הזמנת הרכש</label>
+            <input id="wz-po-file" type="file" accept="application/pdf" onChange={(e) => { setFile(e.target.files?.[0] || null); setState({ phase: 'idle' }); }} />
+            {state.phase === 'error' && <p className="wz-err">{msg[state.code] || msg.error}</p>}
+            <button className="wz-submit" type="submit" disabled={!file || state.phase === 'sending'}>{state.phase === 'sending' ? 'מעלים…' : 'העלאה'}</button>
+          </>
+        )}
+      </form>
+    </div>
+  );
+}
+
 export default function WeizmannOrderForm() {
-  const token = useMemo(() => new URLSearchParams(window.location.search).get('confirm'), []);
+  const params = useMemo(() => new URLSearchParams(window.location.search), []);
+  const token = params.get('confirm');
+  const poToken = params.get('po');
   const [products, setProducts] = useState(null);
   const [loadError, setLoadError] = useState(false);
   const [form, setForm] = useState({ name: '', phone: '', email: '', building: '', floor: '', room: '', website: '' });
@@ -71,14 +127,14 @@ export default function WeizmannOrderForm() {
   const [serverError, setServerError] = useState('');
 
   useEffect(() => {
-    if (token) return;
+    if (token || poToken) return;
     supabase.functions.invoke('weizmann-orders', { body: { action: 'catalog' } }).then(({ data }) => {
       if (data?.ok) {
         setProducts(data.products);
         setLines(Object.fromEntries(data.products.map((p) => [p.product_id, { variation_id: p.variations[0]?.variation_id ?? null, qty: 0 }])));
       } else setLoadError(true);
     });
-  }, [token]);
+  }, [token, poToken]);
 
   // Units per bulk group (capsules: all types together), for the bulk price.
   const groupQty = useMemo(() => {
@@ -99,6 +155,7 @@ export default function WeizmannOrderForm() {
   const shipping = subtotal > 0 && subtotal < FREE_SHIPPING_FROM ? SHIPPING_FEE : 0;
 
   if (token) return <Confirm token={token} />;
+  if (poToken) return <PoUpload token={poToken} />;
 
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
   const setLine = (id, patch) => setLines((ls) => ({ ...ls, [id]: { ...ls[id], ...patch } }));
