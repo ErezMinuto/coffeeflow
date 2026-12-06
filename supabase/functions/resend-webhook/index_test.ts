@@ -242,6 +242,21 @@ function check(name: string, ok: boolean, detail = "") {
   optoutCfg = { enabled: false, dry_run: false };
   await webhook("email.complained", "sent-c3");
   check("enabled:false: Resend untouched", resendCalls.length === 0, resendCalls.join(","));
+
+  reset();
+  optoutCfg = { enabled: true, dry_run: false };
+  // Make the mirror throw outside its own catches: createLogger() calls
+  // crypto.randomUUID(). The first call is the test's own svix-id.
+  const realUuid = crypto.randomUUID.bind(crypto);
+  let uuidCalls = 0;
+  crypto.randomUUID = (() => {
+    if (++uuidCalls > 1) throw new Error("uuid exploded");
+    return realUuid();
+  }) as typeof crypto.randomUUID;
+  let status = 0;
+  try { status = await webhook("email.complained", "sent-c4"); } finally { crypto.randomUUID = realUuid; }
+  check("the mirror really threw", uuidCalls >= 2, `randomUUID calls=${uuidCalls}`);
+  check("a throw inside the mirror still answers 200", status === 200, `status=${status}`);
 }
 
 console.log(failures === 0 ? "\nall passed" : `\n${failures} failed`);

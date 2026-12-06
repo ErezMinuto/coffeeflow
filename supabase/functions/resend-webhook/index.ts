@@ -316,8 +316,13 @@ serve(async (req) => {
         .eq("email", email);
 
       // 7. Mirror it into Resend (ops_profile 'resend_optout_mirror', see
-      // resend_optout.ts). Best-effort: never fails the webhook.
-      await mirrorOptout(email, optOutReason, resendEmailId);
+      // resend_optout.ts). Best-effort: a throw here (logger, config read)
+      // must not turn into a 500, which would make Resend retry the event.
+      try {
+        await mirrorOptout(email, optOutReason, resendEmailId);
+      } catch (e) {
+        console.error("resend_optout_mirror: aborted:", (e as Error)?.message ?? e);
+      }
     }
 
     return new Response(JSON.stringify({ ok: true, event: eventType }), {
