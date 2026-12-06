@@ -106,6 +106,7 @@ export const GATES: Record<string, { cases: Case[]; preflight?: boolean; env?: R
     env: { WEIZMANN_PO_INGEST_SECRET: 'test-ingest-secret' },
     cases: [
       { name: 'catalog (public on purpose)', body: { action: 'catalog' }, allow: ALL },
+      { name: 'po_upload (public on purpose; the order token is checked inside)', body: { action: 'po_upload', token: 'x' }, allow: ALL },
       { name: 'po_ingest', body: { action: 'po_ingest', data: '' }, allow: ['employee', 'schedule_manager', 'admin'] },
       { name: 'po_ingest with a wrong script secret', headers: { 'x-po-ingest-secret': 'wrong' }, body: { action: 'po_ingest', data: '' }, allow: ['employee', 'schedule_manager', 'admin'] },
       { name: 'po_ingest from the Gmail script', headers: { 'x-po-ingest-secret': 'test-ingest-secret' }, body: { action: 'po_ingest', data: '' }, allow: ALL },

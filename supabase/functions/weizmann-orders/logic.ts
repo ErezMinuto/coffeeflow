@@ -236,6 +236,20 @@ export interface PoFields { po_number: string | null; total: number | null; requ
 export interface OpenOrder { id: string; requester_name: string; total: number }
 export interface PoMatch { order_id: string | null; candidates: string[]; notes: string[] }
 
+/**
+ * A PO the requester uploaded through their order's private link. The link
+ * already says which order it is, so it attaches when the PO number is readable
+ * and the total matches the quote; otherwise a person checks it.
+ */
+export function matchPoForOrder(po: PoFields, order: OpenOrder): PoMatch {
+  const notes: string[] = []
+  if (!po.po_number) notes.push('לא נמצא מספר הזמנת רכש במסמך')
+  if (po.total == null) notes.push('לא נמצא סכום במסמך')
+  else if (Math.abs(po.total - order.total) >= 0.01) notes.push(`הסכום במסמך (${po.total}) שונה מההצעה (${order.total})`)
+  const ok = notes.length === 0
+  return { order_id: ok ? order.id : null, candidates: [order.id], notes }
+}
+
 export function normalisePoNumber(v: unknown): string | null {
   const s = typeof v === 'string' || typeof v === 'number' ? String(v).replace(/\D/g, '') : ''
   return s.length >= 5 && s.length <= 15 ? s : null

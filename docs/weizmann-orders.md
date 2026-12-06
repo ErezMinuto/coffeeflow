@@ -22,7 +22,7 @@ The quote and the tax invoice are **real MFlow documents**.
 |------|-----|--------------|
 | 1 | Requester | Fills `/weizmann` (public). Only `@weizmann.ac.il` addresses. Gets a confirm link by email. |
 | 2 | Automatic | The click creates the MFlow quotation (`POST /api/v3/sells/create`, `doc_type: quotation`) and emails its PDF link. |
-| 3 | Automatic / staff | The PO PDF arrives (Gmail script or upload on `/weizmann-orders`). Claude reads PO number, total, requester; the matcher attaches it or queues it for review. |
+| 3 | Requester / automatic / staff | The quote email carries a private link (`/weizmann?po=<token>`, one per order) where the requester uploads the PO; it attaches when the PO number is readable and the total equals the quote. POs can also arrive by the Gmail script or staff upload on `/weizmann-orders`, where the matcher also needs the requester's name. Anything unclear is queued for review. |
 | 4 | Staff | "הפקת חשבונית מס" converts the quotation (`PUT /api/v3/sells/update/{id}` with `converting_doc: true, doc_type: tax_invoice`) and adds the PO number to the notes. Then staff open the invoice in MFlow, press "שליחה למייל", and click "נשלחה" on the staff page. |
 | 5 | Staff | Packer enters their name + tracking number → order is `shipped`. |
 
