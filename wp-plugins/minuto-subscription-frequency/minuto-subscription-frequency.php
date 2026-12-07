@@ -1,8 +1,8 @@
 <?php
 /**
  * Plugin Name:       Minuto Subscription Frequency
- * Description:       Lets coffee-subscription customers choose delivery every 1, 2 or 3 months. Works alongside the theme's subscription builder without changing it.
- * Version:           0.1.0
+ * Description:       Lets coffee-subscription customers choose delivery every 1, 2 or 3 months, and gives renewal orders the shipping method of the first order so they can be sent to Cargo. Works alongside the theme's subscription builder without changing it.
+ * Version:           0.2.0
  * Author:            Minuto Cafe
  * Requires at least: 6.0
  * Requires PHP:      7.4
@@ -20,6 +20,14 @@
  *      theme activates it; we change the interval there. On activation and
  *      after every renewal, WCS calculates the next charge from that interval.
  *
+ *   4. The theme copies products, discount and addresses onto the subscription
+ *      but no shipping line, so every renewal order arrives without a shipping
+ *      method, and Cargo (which only offers "שלח ל CARGO" for allowed methods)
+ *      ignores it. When WCS creates a renewal order for a coffee subscription
+ *      with no shipping line, we copy the first order's shipping method onto
+ *      it at 0 ₪, so the amount charged is unchanged. This also covers
+ *      subscriptions created before this version.
+ *
  * Fail-safe: any missing or unexpected value leaves the subscription exactly as
  * the theme makes it today (monthly). Deactivating the plugin restores today's
  * behaviour for new sign-ups; subscriptions already created keep their schedule.
@@ -31,7 +39,7 @@ if (!defined('ABSPATH')) {
 
 final class Minuto_Subscription_Frequency
 {
-    const VERSION     = '0.1.0';
+    const VERSION     = '0.2.0';
     const ALLOWED     = [1, 2, 3];
     const SESSION_KEY = 'minuto_sub_interval';
     const META_KEY    = '_minuto_sub_interval';
@@ -47,6 +55,9 @@ final class Minuto_Subscription_Frequency
 
         // 3. Apply it when the subscription is created.
         add_filter('wcs_created_subscription', [__CLASS__, 'apply_interval'], 10, 1);
+
+        // 4. Give renewal orders a shipping method so they can go to Cargo.
+        add_filter('wcs_renewal_order_created', [__CLASS__, 'add_shipping_to_renewal'], 20, 2);
 
         add_action('wp_enqueue_scripts', [__CLASS__, 'enqueue']);
     }
@@ -124,6 +135,56 @@ final class Minuto_Subscription_Frequency
             }
         }
         return $subscription;
+    }
+
+    /**
+     * Copies the first order's shipping method onto a coffee-subscription
+     * renewal order that has none. The copied line costs 0, so the order total
+     * (the amount the gateway charges) does not change.
+     *
+     * @param WC_Order        $renewal_order
+     * @param WC_Subscription $subscription
+     * @return WC_Order the same order
+     */
+    public static function add_shipping_to_renewal($renewal_order, $subscription)
+    {
+        try {
+            if (!($renewal_order instanceof WC_Order) || !is_object($subscription) || !method_exists($subscription, 'get_parent')) {
+                return $renewal_order;
+            }
+            if ($subscription->get_meta('_coffee_subscription_created') !== 'yes') {
+                return $renewal_order; // not from the coffee builder
+            }
+            if (count($renewal_order->get_shipping_methods()) > 0) {
+                return $renewal_order; // already has one
+            }
+            $parent = $subscription->get_parent();
+            if (!$parent) {
+                return $renewal_order;
+            }
+
+            $names = [];
+            foreach ($parent->get_shipping_methods() as $source) {
+                $item = new WC_Order_Item_Shipping();
+                $item->set_method_title($source->get_method_title());
+                $item->set_method_id($source->get_method_id());
+                $item->set_instance_id($source->get_instance_id());
+                $item->set_total(0);
+                $item->set_taxes(['total' => []]);
+                $renewal_order->add_item($item);
+                $names[] = $source->get_method_title();
+            }
+            if (!$names) {
+                return $renewal_order;
+            }
+            $renewal_order->save();
+            $renewal_order->add_order_note('שיטת משלוח הועתקה מההזמנה הראשונה של המנוי: ' . implode(', ', $names));
+        } catch (Throwable $e) {
+            if (function_exists('wc_get_logger')) {
+                wc_get_logger()->error('Shipping not added to renewal: ' . $e->getMessage(), ['source' => 'minuto-subscription-frequency']);
+            }
+        }
+        return $renewal_order;
     }
 
     public static function label(int $interval): string
