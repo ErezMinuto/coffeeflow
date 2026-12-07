@@ -24,6 +24,8 @@ import {
 import { checkBlogProducts } from "../_shared/blog_products.ts";
 import { fetchMinutoCoffeeCatalog } from "../seo-agent/services/cmsApi.ts";
 import { delegateToAgent } from "./delegate.ts";
+import { adImageStatus, adBagCoffees, renderAdImage, startAdImage } from "./ad_image.ts";
+import { isServiceCaller } from "../_shared/service_caller.ts";
 import {
   aggregateGoogleCampaigns, summarizeSearchImpressionShare, summarizeKeywords,
   formatSearchISBlock, formatKeywordBlock,
@@ -2770,6 +2772,25 @@ ${dataSection}`;
     }
   }
 
+  // Ad image render (ad_image.ts). Started by the brain's create_ad_image in a
+  // request of its own, so the render gets its own 400 s wall clock instead of
+  // the chat turn's. Answers 202 at once; the image lands at
+  // marketing/ad-images/<id>.jpg when a render passes the bag-label check.
+  if (body.agent === "render_ad_image") {
+    if (!(await isServiceCaller(req))) return forbidden(CORS);
+    const job = renderAdImage(supabase, body as Record<string, unknown>, {
+      supabaseUrl: SUPA_URL, geminiKey: Deno.env.get("GEMINI_API_KEY") ?? "",
+    }).then((r) => {
+      if (r.ok) console.log(`[render_ad_image] ${r.id} ready after ${r.attempts} attempt(s)`);
+      else console.error(`[render_ad_image] ${(body as any).id} failed:`, r.error ?? (r.issues ?? []).join(" | "));
+    }).catch((e) => console.error("[render_ad_image] crashed:", e?.message));
+    // deno-lint-ignore no-explicit-any
+    const rt = (globalThis as any).EdgeRuntime;
+    if (rt?.waitUntil) rt.waitUntil(job); else await job;
+    return new Response(JSON.stringify({ started: true, id: (body as any).id }),
+      { status: 202, headers: { ...CORS, "Content-Type": "application/json" } });
+  }
+
   if (body.agent === "meta_ads_strategist") {
     const question = (body as any).question as string | undefined;
     const history  = ((body as any).history ?? []) as Array<{ role: "user" | "assistant"; content: any }>;
@@ -2903,7 +2924,7 @@ These are not two versions of the same thing, and proposing the same campaign on
 4. **Creative Brief**
    - *Meta*: visual concept + full Hebrew copy (3 hook variants for A/B test)
    - *Google Search*: at least 3 headlines (**hard limit 30 characters each**) and 2 descriptions (**hard limit 90 characters**). Hebrew is dense — count the characters before you propose them, and say the count.
-   - *Google PMax*: 3+ headlines (30), 1+ long headline (90), 2+ descriptions (90), a business name (25), plus three images the owner must supply — a 1:1 logo, a 1.91:1 marketing image, and a 1:1 square marketing image. Google will NOT generate these; if the owner has no suitable assets, say so before proposing PMax.
+   - *Google PMax*: 3+ headlines (30), 1+ long headline (90), 2+ descriptions (90), a business name (25), plus three images — a 1:1 logo, a 1.91:1 marketing image, and a 1:1 square marketing image. Google will NOT generate these. You can make the two marketing images with \`create_ad_image\` (landscape and square); the logo the owner must supply.
 5. **Budget Proposal** — daily spend recommendation with justification + expected results
 
 # Brand Voice & Identity
@@ -2934,9 +2955,14 @@ Your tools fall into two classes, and the distinction matters:
 - \`get_google_campaign_performance\` — live Google performance (spend, clicks, conversions, CPA, ROAS, per campaign). Note it reports which conversion metric it used: all_conversions is the superset, because conversion actions marked "Secondary" in the Google UI are invisible to the plain conversions metric.
 - \`get_google_search_terms\` — the actual queries that triggered our ads, with the spend that produced no conversions. This is your single best Google research tool and has no Meta equivalent. Use it before proposing keywords, and use it to find negatives — but a costly search term is not a negative if **Google Ads business rules** below say to keep it.
 - \`get_ga4_data\`, \`get_search_console_data\`, \`get_woocommerce_data\`, \`get_competitor_ads\`, \`find_post\`
+- \`get_ad_image\` — whether an image you started with create_ad_image is ready, still rendering or failed.
+
+**IMAGE tool — you CAN make ad images; never say you can't.**
+- \`create_ad_image\` — renders a photo-real ad image built around the REAL Minuto bag photos (1-4 bags), checked against them so the labels are exact. Formats: \`square\` (1:1: Meta feed, PMax square image) and \`landscape\` (1.91:1, 1200x628: Meta link ad, PMax marketing image). Write the scene in English: setting, surface, light, props (e.g. a café counter beside a 2-group espresso machine). The images never contain people, hands or added text; the Hebrew message goes in the ad copy. Bags it can show: ${adBagCoffees().join(", ")}. Fire it once the owner asked for an image or agreed to the visual concept; it makes a file only, publishes nothing. It renders in the background for 2-4 minutes and the owner sees it appear in the chat. Before an image URL goes into \`draft_meta_campaign\` or \`draft_google_campaign\`, call \`get_ad_image\` and confirm it is "ready", and the owner must have seen it and said yes.
+- Real photos from the owner (training a barista, the roaster at work) can beat a rendered scene, above all for B2B. Offer them as an option next to a rendered image, never as the only way.
 
 **WRITE tools — these fire ONLY after the owner's explicit written approval** ("yes build it" / "approved" / "אישרתי" / "תבנה"). Speculation is never approval; "should I?" is never approval. Approval for one campaign is not approval for the next one.
-1. \`draft_meta_campaign\` — creates a PAUSED campaign in Meta Ads Manager. Fire ONLY after the owner approved ALL of: campaign name, objective, audience, Hebrew creative, daily budget, AND image URL.
+1. \`draft_meta_campaign\` — creates a PAUSED campaign in Meta Ads Manager. Fire ONLY after the owner approved ALL of: campaign name, objective, audience, Hebrew creative, daily budget, AND image URL (one the owner sent, or a create_ad_image result that get_ad_image reports ready and the owner approved).
 2. \`draft_google_campaign\` — creates a PAUSED Google campaign, Search or Performance Max. Fire ONLY after the owner approved ALL of: campaign name, campaign type, keywords + match types (Search), the full Hebrew ad text within Google's character limits, daily budget, landing page, and the three image URLs (PMax). Pass \`validate_only: true\` first if you want Google to check the spec without creating anything — that is free and instant, and it is the right move when you are unsure the copy fits.
 3. \`edit_campaign\` / \`edit_google_campaign\` — change a campaign's name or daily budget, or pause it. ALWAYS show the owner current → new before firing. You can NEVER turn a campaign on: the owner activates campaigns themselves in Ads Manager / Google Ads, and the tools refuse ACTIVE/ENABLED. When a campaign is ready, tell the owner it is ready to activate there.
 4. **Never invent an id.** Campaign ids come from a tool result, never from your own head. A made-up number can match a real campaign you did not mean and the change will go through. If you don't have the id, fetch it. When you report a change, name the CAMPAIGN so the owner can catch a wrong target.
@@ -3190,6 +3216,26 @@ ${postsBlock}
             },
           },
           required: ["agent", "title"],
+        },
+      }, {
+        name: "create_ad_image",
+        description: "Render an ad image built around the REAL Minuto bag photos, checked against them before it is kept. Runs in the background (2-4 minutes) and returns an id and the URL the image will have. Square = 1:1, landscape = 1.91:1 at 1200x628. No people, hands or added text in the image. Makes a file only; publishes nothing.",
+        input_schema: {
+          type: "object",
+          properties: {
+            format: { type: "string", enum: ["square", "landscape"] },
+            products: { type: "array", items: { type: "string" }, description: "1-4 Minuto coffees whose sealed bags appear, by name (\"Aristo\", \"Brazil\"). If a name is refused, the result lists the valid ones." },
+            scene_brief: { type: "string", description: "The scene in English, under 600 characters: setting, surface, light, props. Not the bags (they come from the photos) and no text, people or hands." },
+          },
+          required: ["format", "products", "scene_brief"],
+        },
+      }, {
+        name: "get_ad_image",
+        description: "Check an image started with create_ad_image: ready (with its URL), still rendering, or failed. Read-only.",
+        input_schema: {
+          type: "object",
+          properties: { id: { type: "string", description: "The id create_ad_image returned." } },
+          required: ["id"],
         },
       }, {
         name: "get_campaign_performance",
@@ -3653,6 +3699,22 @@ ${postsBlock}
                 ? `${j.validate_only ? "VALIDATED (nothing applied)" : "Applied"} on campaign "${j.campaign_name}" (id ${j.campaign_id}): ${JSON.stringify(j.applied)}.${(j.warnings ?? []).length ? " Warnings: " + j.warnings.join("; ") : ""} ALWAYS state the campaign NAME back to the owner so they can catch a wrong target.`
                 : `Keyword change FAILED: ${j.error ?? "unknown"}.`;
             } catch (e: any) { resultText = `Keyword change FAILED: ${e?.message}`; }
+            toolCallsExecuted.push({ name: tu.name, input: tu.input, result: resultData });
+          } else if (tu.name === "create_ad_image") {
+            try {
+              const out = await startAdImage(tu.input ?? {}, { supabaseUrl: SUPA_URL, serviceKey: SUPA_KEY });
+              resultData = out.data;
+              resultText = out.text;
+            } catch (e: any) {
+              resultText = `Ad image NOT started: ${e?.message}. Tell the owner.`;
+            }
+            toolCallsExecuted.push({ name: tu.name, input: tu.input, result: resultData });
+          } else if (tu.name === "get_ad_image") {
+            try {
+              const out = await adImageStatus(supabase, String(tu.input?.id ?? ""), SUPA_URL);
+              resultData = out.data;
+              resultText = out.text;
+            } catch (e: any) { resultText = `Image check FAILED: ${e?.message}`; }
             toolCallsExecuted.push({ name: tu.name, input: tu.input, result: resultData });
           } else if (tu.name === "find_post") {
             // Search ALL organic posts/reels by keyword (not just the recent 12).

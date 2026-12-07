@@ -13,6 +13,48 @@ const STORAGE_KEY = 'marketing_brain_chat'
 const CHIP = 'mt-2 me-2 inline-flex items-center gap-1.5 min-h-8 px-2.5 py-1 rounded-md border border-surface-200 bg-white text-[12.5px] font-medium text-surface-700 text-right'
 const CHIP_LINK = `${CHIP} transition-[background-color,transform] duration-150 active:scale-[0.97] [@media(hover:hover)]:hover:bg-surface-50 [@media(hover:hover)]:hover:text-surface-900`
 
+// An ad image from create_ad_image renders in the background for 2-4 minutes
+// at a URL known up front. Retry loading it until it exists (or ~8 minutes
+// pass, when the render has certainly ended), then show it.
+const AD_IMAGE_RETRY_MS = 15_000
+const AD_IMAGE_GIVE_UP_MS = 8 * 60_000
+
+function AdImageChip({ url }: { url: string }) {
+  const [state, setState] = useState<'waiting' | 'ready' | 'failed'>('waiting')
+  const [attempt, setAttempt] = useState(0)
+  const started = useRef(Date.now())
+  const retry = () => {
+    if (Date.now() - started.current > AD_IMAGE_GIVE_UP_MS) { setState('failed'); return }
+    setTimeout(() => setAttempt((a) => a + 1), AD_IMAGE_RETRY_MS)
+  }
+  if (state === 'failed') {
+    return (
+      <span className={CHIP}>
+        <AlertCircle size={14} aria-hidden="true" className="text-surface-400 shrink-0" /> התמונה לא נוצרה · אפשר לבקש מהמוח לנסות שוב
+      </span>
+    )
+  }
+  return (
+    <span className="block mt-2">
+      {state === 'waiting' && (
+        <span className={CHIP}>
+          <Loader2 size={14} aria-hidden="true" className="animate-spin text-surface-400 shrink-0" /> מעצב תמונה למודעה · 2-4 דקות
+        </span>
+      )}
+      <a href={url} target="_blank" rel="noopener noreferrer" className={state === 'ready' ? 'inline-block' : 'hidden'}>
+        <img
+          key={attempt}
+          src={`${url}?v=${attempt}`}
+          alt="תמונה למודעה"
+          onLoad={() => setState('ready')}
+          onError={retry}
+          className="max-w-[260px] w-full rounded-md border border-surface-200"
+        />
+      </a>
+    </span>
+  )
+}
+
 // Renders the outcome of a tool the brain fired (Meta draft / Google draft /
 // organic queue). Read-only tools render nothing — their result is already in
 // the brain's own reply.
@@ -56,6 +98,8 @@ function ToolChip({ t }: { t: ToolCall }) {
       </Link>
     )
   }
+  if (t.name === 'create_ad_image' && r?.ok && r?.url) return <AdImageChip url={r.url} />
+  if (t.name === 'get_ad_image' && r?.status === 'ready' && r?.url) return <AdImageChip url={r.url} />
   if (t.name === 'queue_organic_task') {
     return (
       <span className={CHIP}>
