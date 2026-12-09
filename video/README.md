@@ -38,6 +38,14 @@ and Remotion adds the Hebrew captions, the logo and the REAL bag packshot.
   warnings in the run summary.
 - **Bags:** the bag is only ever a real `PACKSHOTS` file, overlaid in Remotion and
   never generated.
+- **Image library:** the library works as a source. The best fit is the prepared 9:16
+  crops in `upload_images_ready/9x16/<folder>/` (see `example-spec-library.json`).
+  The library's own rules apply:
+  - `PHOTO_EXCLUDE` photos are refused.
+  - Bar, roaster and equipment photos can only be animated, never shown as photographed.
+    The rule fails closed: a library photo can be shown as photographed only from
+    `bag_scenes/` or `lifestyle/` (the owner's own photos for this tool).
+  - Real bag photos (`bag_scenes/`) can only be shown as photographed, never animated.
 - **Scope:** nothing is written to Supabase and nothing is published. Label the result
   as AI content when you post it.
 

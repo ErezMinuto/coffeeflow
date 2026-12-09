@@ -106,6 +106,52 @@ def packshot_files(path: str = SHOT_LIBRARY) -> set[str]:
     return set(re.findall(r"file:\s*'([^']+)'", block))
 
 
+def photo_exclude(path: str = SHOT_LIBRARY) -> set[str]:
+    """PHOTO_EXCLUDE in _shared/shot_library.ts: library photos (<folder>/<file>) never to be used.
+    Reads the literal entries and expands the `...[slugs].map(slug => `...${slug}...`)` spread."""
+    src = open(path, encoding='utf-8').read()
+    block = src[src.index('export const PHOTO_EXCLUDE'):]
+    block = block[:block.index('\n])')]
+    out = set(re.findall(r"^\s*'([\w\-]+/[\w\-.]+)'", block, re.M))
+    for slugs, tmpl in re.findall(r"\.\.\.\[(.*?)\]\s*\.map\(\s*slug\s*=>\s*`([^`]+)`\s*\)", block, re.S):
+        for slug in re.findall(r"'([^']+)'", slugs):
+            out.add(tmpl.replace('${slug}', slug))
+    return out
+
+
+# Image library (marketing/upload_images/<folder>/, prepared crops in
+# upload_images_ready/<ratio>/<folder>/). Owner rules from _shared/shot_library.ts:
+# the library's bar, roaster and equipment photos (machine/, roaster/, hands/,
+# pitchers/, brewing/, cups/, beans/) are never published as photographed
+# (2026-11-04), so they may only be animated. This fails CLOSED: a library photo may
+# be shown as photographed only from a folder listed in LIBRARY_STILL_OK, so a folder
+# added later is animate-only until someone decides otherwise. A real bag photo is
+# only ever shown as photographed, since animating it would make the model redraw
+# the bag and its label.
+LIBRARY_RE = re.compile(r'^upload_images(?:_ready/(?:9x16|4x5|1x1))?/([^/]+)/([^/]+)$')
+LIBRARY_STILL_OK = {'bag_scenes', 'lifestyle'}   # lifestyle/: the owner's own photos for this tool
+LIBRARY_STILL_ONLY = {'bag_scenes'}
+LIBRARY_REFUSED = {'coffee_bags'}   # packshots: use "bag", which overlays the real packshot
+
+
+def library_rule(photo: str, mode: str, replace: bool, excluded: set[str]) -> str | None:
+    """Why a library photo can't be used this way, or None if it can."""
+    m = LIBRARY_RE.match(photo)
+    if not m:
+        return None
+    folder, file = m.groups()
+    if f'{folder}/{file}' in excluded:
+        return f'{folder}/{file} is in PHOTO_EXCLUDE (owner: never use this photo)'
+    if folder in LIBRARY_REFUSED:
+        return 'packshots are not shots: set "bag" and the real packshot is overlaid on the end card'
+    if mode == 'still' and folder not in LIBRARY_STILL_OK:
+        return (f'{folder}/ photos are never published as photographed (owner rule): use mode "animate" '
+                f'(stills only from {", ".join(sorted(LIBRARY_STILL_OK))}/)')
+    if folder in LIBRARY_STILL_ONLY and (mode != 'still' or replace):
+        return 'a real bag photo is only shown as photographed: use mode "still" without replace_person (animating it redraws the bag)'
+    return None
+
+
 def _text(v, field: str, limit: int) -> str:
     if v is None:
         return ''
@@ -117,8 +163,9 @@ def _text(v, field: str, limit: int) -> str:
     return v
 
 
-def validate(spec: dict, packshots: set[str] | None = None) -> dict:
+def validate(spec: dict, packshots: set[str] | None = None, excluded: set[str] | None = None) -> dict:
     """Normalise and check a spec; raises SpecError with a message the owner can act on."""
+    excluded = photo_exclude() if excluded is None else excluded
     if not isinstance(spec, dict):
         raise SpecError('spec must be a JSON object')
     shots = spec.get('shots')
@@ -153,6 +200,9 @@ def validate(spec: dict, packshots: set[str] | None = None) -> dict:
             'sub': _text(s.get('sub'), f'shot {i}.sub', 60),
             'focus': [float(focus[0]), float(focus[1])],
         }
+        why = library_rule(photo, mode, replace, excluded)
+        if why:
+            raise SpecError(f'shot {i} ({photo}): {why}')
         if mode == 'animate' and not shot['motion']:
             raise SpecError(f'shot {i}.motion is required for an animated shot (describe a small, calm movement)')
         shot['key'] = shot_key(shot)

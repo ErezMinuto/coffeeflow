@@ -66,6 +66,52 @@ class SpecTests(unittest.TestCase):
             L.validate(bad)
 
 
+class LibraryTests(unittest.TestCase):
+    LIB = json.load(open(os.path.join(HERE, 'example-spec-library.json'), encoding='utf-8'))
+
+    def spec_with(self, photo, mode='animate', replace=False):
+        shot = {'photo': photo, 'mode': mode, 'seconds': 4, 'replace_person': replace, 'motion': 'light moves'}
+        return {'shots': [shot]}
+
+    def test_library_example_is_valid(self):
+        spec = L.validate(copy.deepcopy(self.LIB))
+        self.assertEqual([s['mode'] for s in spec['shots']], ['animate', 'animate', 'still'])
+
+    def test_exclude_list_parsed_including_window_spread(self):
+        e = L.photo_exclude()
+        self.assertIn('roaster/IMG_5188.jpg', e)
+        self.assertIn('bag_scenes/guji_window.jpg', e)
+        self.assertIn('bag_scenes/yirgacheffe_window.jpg', e)
+
+    def test_excluded_photo_refused_in_raw_and_prepared_paths(self):
+        for p in ('upload_images/roaster/IMG_5188.jpg', 'upload_images_ready/9x16/roaster/IMG_5172.jpg',
+                  'upload_images_ready/4x5/bag_scenes/guji_window.jpg'):
+            with self.assertRaisesRegex(L.SpecError, 'PHOTO_EXCLUDE', msg=p):
+                L.validate(self.spec_with(p, mode='still' if 'bag_scenes' in p else 'animate'))
+
+    def test_bar_and_roaster_photos_never_raw(self):
+        # Every real library folder except bag_scenes, plus a folder added later (fails closed).
+        for folder in ('machine', 'roaster', 'hands', 'pitchers', 'brewing', 'cups', 'beans', 'some_new_folder'):
+            with self.assertRaisesRegex(L.SpecError, 'never published as photographed', msg=folder):
+                L.validate(self.spec_with(f'upload_images_ready/9x16/{folder}/x.jpg', mode='still'))
+            L.validate(self.spec_with(f'upload_images_ready/9x16/{folder}/x.jpg', mode='animate'))
+
+    def test_real_bag_photo_never_animated(self):
+        p = 'upload_images_ready/9x16/bag_scenes/guji_counter.jpg'
+        with self.assertRaisesRegex(L.SpecError, 'only shown as photographed'):
+            L.validate(self.spec_with(p, mode='animate'))
+        with self.assertRaisesRegex(L.SpecError, 'only shown as photographed'):
+            L.validate(self.spec_with(p, mode='still', replace=True))
+        L.validate(self.spec_with(p, mode='still'))
+
+    def test_packshot_folder_is_not_a_shot(self):
+        with self.assertRaisesRegex(L.SpecError, 'packshots are not shots'):
+            L.validate(self.spec_with('upload_images/coffee_bags/GUJI.png', mode='still'))
+
+    def test_owner_photos_outside_library_folders_unaffected(self):
+        L.validate(self.spec_with('upload_images/lifestyle/bar.jpg', mode='still'))
+
+
 class PolicyTests(unittest.TestCase):
     def all_ok(self, names):
         out = {}

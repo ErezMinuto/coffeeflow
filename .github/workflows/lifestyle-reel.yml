@@ -11,7 +11,8 @@ name: Lifestyle reel (AI, test only)
 #   2. stage=animate  same spec + people_run=<run id of step 1>. Animates, QAs, renders.
 #      (A spec with no "replace_person" shot can go straight to step 2.)
 #
-# Spec example: scripts/reel/lifestyle/example-spec.json. Cost ceiling is printed
+# Spec examples: scripts/reel/lifestyle/example-spec.json (owner's own photos) and
+# example-spec-library.json (the image library's prepared 9:16 crops). Cost ceiling is printed
 # before any paid call (about $0.07 per generated second, at most 2 tries per shot).
 #
 # Secrets: GEMINI_API_KEY, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY.
@@ -62,8 +63,10 @@ jobs:
           cache-dependency-path: video/package-lock.json
       - name: Unit tests
         run: python3 -m unittest discover -s scripts/reel/lifestyle -p 'test_*.py' -v
-      - name: Example spec is valid
-        run: python3 scripts/reel/lifestyle/lifestyle.py check --spec scripts/reel/lifestyle/example-spec.json
+      - name: Example specs are valid
+        run: |
+          python3 scripts/reel/lifestyle/lifestyle.py check --spec scripts/reel/lifestyle/example-spec.json
+          python3 scripts/reel/lifestyle/lifestyle.py check --spec scripts/reel/lifestyle/example-spec-library.json
       - name: Remotion compositions compile
         working-directory: video
         run: |
