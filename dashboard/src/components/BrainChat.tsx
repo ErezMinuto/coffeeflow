@@ -56,6 +56,15 @@ function ToolChip({ t }: { t: ToolCall }) {
       </Link>
     )
   }
+  // make_ad_image: a render for a Meta ad, never posted. The brain shares the
+  // link once it is ready (a few minutes later), so the chip has none.
+  if (t.name === 'make_ad_image' && r?.ok) {
+    return (
+      <span className={CHIP}>
+        <CheckCircle2 size={14} aria-hidden="true" className="text-ok shrink-0" /> תמונה למודעה בהכנה · מוכנה בעוד כמה דקות
+      </span>
+    )
+  }
   if (t.name === 'queue_organic_task') {
     return (
       <span className={CHIP}>
