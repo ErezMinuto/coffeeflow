@@ -1,0 +1,13 @@
+{
+  "format": "reel",
+  "shots": [
+    {"photo": "upload_images_ready/9x16/roaster/minuto-roaster-13.jpg", "mode": "animate", "seconds": 4,
+     "motion": "Very slow push-in toward the roaster. Warm light shifts gently across the brushed steel. The machine itself stays still. No smoke, no steam.",
+     "caption": "קלייה טרייה", "sub": "כל שבוע, ברחובות"},
+    {"photo": "upload_images_ready/9x16/cups/IMG_5179.jpg", "mode": "animate", "seconds": 4,
+     "motion": "Cinemagraph. Almost static camera. Only the light moves: soft daylight drifts slowly across the table and the cup. The drink stays perfectly still.",
+     "caption": "הכוס של הבוקר"},
+    {"photo": "upload_images_ready/9x16/bag_scenes/guji_counter.jpg", "mode": "still", "seconds": 4, "focus": [0.5, 0.6]}
+  ],
+  "end": {"title": "Guji, אתיופיה", "sub": "פירותי, הדרי, סיומת מתוקה"}
+}
