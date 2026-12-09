@@ -58,3 +58,19 @@ export function unpostedVisualLabel(
   return `RENDERED, NOT POSTED — this is only an image, not a story or a post. It counts toward no quota until you queue an instagram_post with parent_task_id set to it` +
     (reviewRequired ? ' (visual QA flagged it; prefer a fresh render)' : '')
 }
+
+/**
+ * The progress notes the next step sees (the last 12). While today's story is
+ * still due, only the worker's own guard notes (they start with "(") are
+ * kept: the model's free-text notes are what told it, tick after tick, that a
+ * story it never posted was done (2026-12-08..09).
+ */
+export function visibleProgressNotes(notes: string[], storyDue: boolean): string {
+  const last = notes.slice(-12)
+  if (!storyDue) return last.map(n => `- ${n}`).join('\n') || '(none yet)'
+  const guards = last.filter(n => n.trim().startsWith('('))
+  return [
+    "(your earlier notes are hidden: today's story is still due. Work from the IG CADENCE counts and the sub-task list.)",
+    ...guards.map(n => `- ${n}`),
+  ].join('\n')
+}

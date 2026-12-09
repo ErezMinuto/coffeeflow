@@ -19,7 +19,7 @@ import { isServiceCaller, unauthorized } from '../_shared/service_caller.ts'
 import { runLogged } from '../_shared/run_logged.ts'
 import { createSupabase, insertTasks } from '../seo-agent/db.ts'
 import { updateIfOwned } from './ownership.ts'
-import { unpostedVisualLabel, visualReuseReason } from './visual_reuse.ts'
+import { unpostedVisualLabel, visibleProgressNotes, visualReuseReason } from './visual_reuse.ts'
 import { isAdImageBrief } from '../_shared/ad_image_purpose.ts'
 import {
   callClaude,
@@ -640,6 +640,14 @@ serve(runLogged('mission-worker', async (req, log) => {
 
   // ── 3. ONE reasoning step ───────────────────────────────────────────
   const system = buildMissionSystemPrompt(inflight, isDailyIgCadence)
+  // While today's story is still due, the model's OWN earlier notes are not
+  // shown. Once one says "today's story is done" the model believes it over
+  // the database counts: 2026-12-08..09 it re-wrote that note on ~250 ticks
+  // and queued nothing, and an explicit "that note is WRONG" line in the
+  // cadence block did not move it. The guard notes this worker writes itself
+  // (all start with "(", e.g. "(did NOT queue the story visual — …)") stay,
+  // so the model still learns why its last attempt was refused.
+  const notesBlock = visibleProgressNotes(state.progress_notes ?? [], !!cadence && cadence.storyRemainingToday > 0)
   const userMsg =
     `MISSION OBJECTIVE:\n${mission.objective}\n\n` +
     calendarBlock +
@@ -647,7 +655,7 @@ serve(runLogged('mission-worker', async (req, log) => {
     igCadenceBlock +
     (isDailyIgCadence ? renderRecentScenesBlock(recentIgScenes) : '') +
     `STEP ${mission.steps_taken + 1} of max ${mission.max_steps}.\n\n` +
-    `PROGRESS NOTES SO FAR:\n${(state.progress_notes ?? []).slice(-12).map(n => `- ${n}`).join('\n') || '(none yet)'}\n\n` +
+    `PROGRESS NOTES SO FAR:\n${notesBlock}\n\n` +
     `SUB-TASKS YOU'VE QUEUED (${inflight} still in-flight):\n${subtaskSummary}\n\n` +
     `=== MINUTO COFFEE LINEUP (the ONLY products to feature — copy an EXACT name into products_to_mention; products_to_mention[0] becomes the article's banner hero bag. Never invent a name or feature anything not on this list) ===\n${catalogBlock}\n\n` +
     `=== SEARCH DEMAND — top GSC keywords, last 30d (what real people search; ground topic choices here) ===\n${gscBlock}\n\n` +
