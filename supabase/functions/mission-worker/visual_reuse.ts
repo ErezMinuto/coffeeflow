@@ -35,3 +35,26 @@ export function visualReuseReason(
   }
   return null
 }
+
+/**
+ * How the mission's sub-task list shows a COMPLETED IG visual that has no
+ * instagram_post yet. It used to show "(awaiting admin review)" whenever the
+ * visual QA flagged the render, and the mission read that as "today's story is
+ * posted and waiting in the review queue". On 2026-12-08..09 it wrote that
+ * note every tick and queued nothing, for a visual rendered on 12-07 that was
+ * never posted (and, past 24h, never could be). Stories stopped for days.
+ */
+export function unpostedVisualLabel(
+  visualCreatedAt: string | null,
+  reviewRequired: boolean,
+  now: Date = new Date(),
+): string {
+  if (visualCreatedAt) {
+    const ageH = (now.getTime() - new Date(visualCreatedAt).getTime()) / 3_600_000
+    if (Number.isFinite(ageH) && ageH > MAX_VISUAL_AGE_HOURS) {
+      return `EXPIRED — rendered ${visualCreatedAt.slice(0, 10)} and never posted. It is NOT a story or a post, counts toward no quota and can no longer be posted`
+    }
+  }
+  return `RENDERED, NOT POSTED — this is only an image, not a story or a post. It counts toward no quota until you queue an instagram_post with parent_task_id set to it` +
+    (reviewRequired ? ' (visual QA flagged it; prefer a fresh render)' : '')
+}
