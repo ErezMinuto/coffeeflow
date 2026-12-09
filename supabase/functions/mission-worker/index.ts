@@ -20,6 +20,7 @@ import { runLogged } from '../_shared/run_logged.ts'
 import { createSupabase, insertTasks } from '../seo-agent/db.ts'
 import { updateIfOwned } from './ownership.ts'
 import { unpostedVisualLabel, visualReuseReason } from './visual_reuse.ts'
+import { isAdImageBrief } from '../_shared/ad_image_purpose.ts'
 import {
   callClaude,
   MODEL_ORCHESTRATOR,
@@ -122,6 +123,7 @@ async function fetchRecentlyFeaturedIgProducts(
     for (const v of (data ?? []) as Array<{ brief_data: Record<string, unknown> | null }>) {
       const b = v.brief_data as { destination?: unknown; product_name?: unknown; shot_slots?: { product_names?: unknown } } | null
       if (String(b?.destination ?? '').toLowerCase() !== 'ig_post') continue
+      if (isAdImageBrief(b)) continue   // a Meta ad image, not an IG post
       const pn = String(b?.product_name ?? '').trim()
       if (pn) names.add(pn)
       // A shot with 2-3 bags features every one of them (owner, 2026-11-18).
@@ -204,6 +206,9 @@ async function fetchUncommittedIgVisuals(
       .limit(50)
     const igVis = ((vis ?? []) as Array<{ id: string; brief_data: Record<string, unknown> | null }>)
       .filter(v => String((v.brief_data as { destination?: unknown } | null)?.destination ?? '').toLowerCase() === 'ig_post')
+      // A Meta ad image (brain chat, make_ad_image) has no post by design;
+      // posting it to Instagram would publish an ad creative as a story.
+      .filter(v => !isAdImageBrief(v.brief_data))
     if (igVis.length === 0) return []
     const { data: posts } = await supabase
       .from('seo_tasks')
@@ -268,6 +273,7 @@ async function computeIgCadence(supabase: ReturnType<typeof createSupabase>) {
       .limit(400)
     for (const v of (vis ?? []) as Array<{ brief_data: Record<string, unknown> | null; status: string }>) {
       if (String((v.brief_data as { destination?: unknown } | null)?.destination ?? '').toLowerCase() !== 'ig_post') continue
+      if (isAdImageBrief(v.brief_data)) continue
       igVisualsToday++
       if (String((v.brief_data as { aspect?: unknown } | null)?.aspect ?? '').toLowerCase() === 'story') igStoryVisualsToday++
       if (v.status === 'pending' || v.status === 'processing') igVisualsInFlight++
@@ -281,6 +287,7 @@ async function computeIgCadence(supabase: ReturnType<typeof createSupabase>) {
       .gte('created_at', weekIso)
       .limit(400)
     for (const v of (weekVis ?? []) as Array<{ brief_data: Record<string, unknown> | null; space?: string | null }>) {
+      if (isAdImageBrief(v.brief_data)) continue
       if (Array.isArray((v.brief_data as { slides?: unknown } | null)?.slides)) { weekMix.other++; continue }
       weekMix[classifyIgImage(v.brief_data as Parameters<typeof classifyIgImage>[0], v.space)]++
     }

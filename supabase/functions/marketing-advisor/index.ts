@@ -24,6 +24,7 @@ import {
 import { checkBlogProducts } from "../_shared/blog_products.ts";
 import { fetchMinutoCoffeeCatalog } from "../seo-agent/services/cmsApi.ts";
 import { delegateToAgent } from "./delegate.ts";
+import { AD_ASPECTS, queueAdImage, recentAdImagesBlock, resolveAdImageUrl } from "./ad_image.ts";
 import {
   aggregateGoogleCampaigns, summarizeSearchImpressionShare, summarizeKeywords,
   formatSearchISBlock, formatKeywordBlock,
@@ -2786,7 +2787,7 @@ ${dataSection}`;
       // live API call: this runs on every chat turn, and the strategist can pull
       // live Google numbers itself with get_google_campaign_performance.
       const weekEnd2 = addDays(weekStart, 6);
-      const [metaData, topProducts, pastDrafts, recentPosts, googleCampaigns, googleDrafts, brainEmails, coffeeInStock, googleAdsRules, conversionSetupBlock] = await Promise.all([
+      const [metaData, topProducts, pastDrafts, recentPosts, googleCampaigns, googleDrafts, brainEmails, coffeeInStock, googleAdsRules, conversionSetupBlock, adImagesBlock] = await Promise.all([
         fetchMetaAdData(supabase, weekStart, weekEnd2),
         supabase.from("woo_products")
           .select("name, regular_price, total_sales, stock_status")
@@ -2827,6 +2828,8 @@ ${dataSection}`;
         loadGoogleAdsRules(supabase),
         // Conversion setup (double-counted purchases etc.). Never throws.
         fetchConversionSetupBlock(supabase),
+        // Ad images made with make_ad_image. Never throws.
+        recentAdImagesBlock(supabase),
       ]);
       const metaBlock = buildMetaDataBlock(metaData.metaCurrentAgg, metaData.metaPrevAgg);
 
@@ -2936,7 +2939,7 @@ Your tools fall into two classes, and the distinction matters:
 - \`get_ga4_data\`, \`get_search_console_data\`, \`get_woocommerce_data\`, \`get_competitor_ads\`, \`find_post\`
 
 **WRITE tools — these fire ONLY after the owner's explicit written approval** ("yes build it" / "approved" / "אישרתי" / "תבנה"). Speculation is never approval; "should I?" is never approval. Approval for one campaign is not approval for the next one.
-1. \`draft_meta_campaign\` — creates a PAUSED campaign in Meta Ads Manager. Fire ONLY after the owner approved ALL of: campaign name, objective, audience, Hebrew creative, daily budget, AND image URL.
+1. \`draft_meta_campaign\` — creates a PAUSED campaign in Meta Ads Manager. Fire ONLY after the owner approved ALL of: campaign name, objective, audience, Hebrew creative, daily budget, AND the image (an image_url, a visual_task_id from make_ad_image, or an existing_post).
 2. \`draft_google_campaign\` — creates a PAUSED Google campaign, Search or Performance Max. Fire ONLY after the owner approved ALL of: campaign name, campaign type, keywords + match types (Search), the full Hebrew ad text within Google's character limits, daily budget, landing page, and the three image URLs (PMax). Pass \`validate_only: true\` first if you want Google to check the spec without creating anything — that is free and instant, and it is the right move when you are unsure the copy fits.
 3. \`edit_campaign\` / \`edit_google_campaign\` — change a campaign's name or daily budget, or pause it. ALWAYS show the owner current → new before firing. You can NEVER turn a campaign on: the owner activates campaigns themselves in Ads Manager / Google Ads, and the tools refuse ACTIVE/ENABLED. When a campaign is ready, tell the owner it is ready to activate there.
 4. **Never invent an id.** Campaign ids come from a tool result, never from your own head. A made-up number can match a real campaign you did not mean and the change will go through. If you don't have the id, fetch it. When you report a change, name the CAMPAIGN so the owner can catch a wrong target.
@@ -2952,6 +2955,8 @@ Your tools fall into two classes, and the distinction matters:
    - Email from a BRIEF (no finished copy): pass \`brief\` with angle, and optionally subject_he, products, target_segment. The email agent writes the copy.
    - Blog: \`brief\` with keyword (Hebrew), topic (the H1), key_points, products (exact Minuto coffee names). Instagram: \`brief\` with caption_he (the approved Hebrew caption), optional hashtags, media_type, product_name.
    - Report exactly what the result says: a finished-copy email is a draft in Marketing → History right away; a brief is queued and the draft appears a few minutes later. If it refused or failed, say so and do not promise a draft. Never say an email was sent or scheduled.
+
+8. \`make_ad_image\` — **you CAN make the image for a Meta ad; never tell the owner you can't or that they must photograph something.** It renders one image on Minuto's Instagram image pipeline (a shot from the menu, built from Minuto's real photos of its roastery, bar, bags and brewing gear, with visual QA) for the ad's Hebrew text. It is never posted anywhere. Fire it after the owner agreed to the ad's text and the kind of shot. For café owners (B2B) prefer \`roastery\` or \`bar_moment\`, which show the real place; for home customers a bag shot (\`bag_hero\` / \`bag_with_drink\` with an exact Minuto coffee) or a lifestyle shot. Aspect: \`feed_portrait\` (4:5, default) or \`feed_square\` for the feed, \`story\` for stories. It renders in about 3-5 minutes and then shows under **Ad images** in your live data with its link: send the owner that link, get their yes on the image, then pass its \`visual_task_id\` to \`draft_meta_campaign\` (works with WhatsApp too, because it is a fresh image). If the owner rejects it, make a new one with a different shot or moment. If they would rather use their own photo, an \`image_url\` they give you works as before.
 
 You are the brain over all three hands: recommend across Meta, Google AND organic, but only ACT (fire a write tool) on the owner's explicit approval for that specific action.
 
@@ -3042,6 +3047,9 @@ ${coffeeBlock}
 ## Recent email banner concepts (the art director's idea for each recent email draft, newest first)
 ${scenesBlock}
 
+## Ad images (made with make_ad_image, newest first; pass a READY one's visual_task_id to draft_meta_campaign after the owner approved it)
+${adImagesBlock}
+
 ## Recent organic posts/reels — boostable (pass existing_post {source:"ig", id} to draft_meta_campaign to run one AS an ad; no image needed)
 ${postsBlock}
 
@@ -3096,7 +3104,8 @@ ${postsBlock}
                 utm_content: { type: "string" },
               },
             },
-            image_url: { type: "string", description: "PUBLIC image URL Meta will fetch. Provide EITHER image_url OR existing_post — not both." },
+            image_url: { type: "string", description: "PUBLIC image URL Meta will fetch. Provide ONE of image_url, visual_task_id or existing_post." },
+            visual_task_id: { type: "string", description: "The visual_task_id of a READY image from make_ad_image (see Ad images in your live data), after the owner approved that image. Provide ONE of image_url, visual_task_id or existing_post." },
             existing_post: {
               type: "object",
               description: "Run an EXISTING organic post/reel AS the ad (keeps its real engagement) instead of a fresh image. Use when the owner wants to boost a specific post/reel. Take the id from the 'Recent organic posts' list in your live data.",
@@ -3105,9 +3114,30 @@ ${postsBlock}
                 id: { type: "string", description: "The post/media id from the Recent organic posts list." },
               },
             },
-            destination: { type: "string", enum: ["website", "whatsapp"], description: "website (default) = ad sends to landing_page_url. whatsapp = Click-to-WhatsApp — tapping opens a WhatsApp chat via the Page (no URL); use for conversation/lead campaigns. IMPORTANT: WhatsApp works ONLY with a FRESH image (image_url), NOT existing_post — Meta's API can't put a WhatsApp CTA on an existing organic reel. To use a reel's look, describe a fresh creative instead." },
+            destination: { type: "string", enum: ["website", "whatsapp"], description: "website (default) = ad sends to landing_page_url. whatsapp = Click-to-WhatsApp — tapping opens a WhatsApp chat via the Page (no URL); use for conversation/lead campaigns. IMPORTANT: WhatsApp works ONLY with a FRESH image (image_url or visual_task_id), NOT existing_post — Meta's API can't put a WhatsApp CTA on an existing organic reel. To use a reel's look, make a fresh image with make_ad_image instead." },
           },
           required: ["idea_id", "campaign_name", "objective", "daily_budget_ils", "audience", "creative", "landing_page_url"],
+        },
+      }, {
+        name: "make_ad_image",
+        description: "Make the IMAGE for a Meta ad: renders one image on Minuto's Instagram image pipeline (a shot from the menu, built from Minuto's real photos, with visual QA), for the ad's Hebrew text. Never posted anywhere. Takes about 3-5 minutes; the result shows under 'Ad images' in your live data with its link. Show the owner the link and get their yes before passing its visual_task_id to draft_meta_campaign.",
+        input_schema: {
+          type: "object",
+          properties: {
+            title: { type: "string", description: "Short internal name for this image, e.g. the campaign name." },
+            ad_text_he: { type: "string", description: "The ad's approved Hebrew primary text. The image is made for this text." },
+            shot_type: { type: "string", enum: ["roastery", "bar_moment", "bag_hero", "bag_with_drink", "brew_ritual", "finished_drink", "beans_closeup"], description: "roastery = Minuto's drum roaster (moments: 'the roaster at work', 'fresh beans dropping into the cooling bin', 'a close-up of the roaster'). bar_moment = Minuto's espresso bar ('steaming milk', 'pulling an espresso shot', 'a cup in hand', 'the espresso bar'). bag_hero = a real Minuto bag (needs shot_slots.product_name). bag_with_drink = a bag beside a cup (needs product_name). brew_ritual = a brewer ('a Chemex', 'a pour-over dripper', 'an AeroPress', 'a moka pot', 'a glass server'). finished_drink = a cup ('eye level', 'top down'). beans_closeup = roasted beans." },
+            shot_slots: {
+              type: "object",
+              properties: {
+                product_name: { type: "string", description: "Bag shots only: the EXACT Minuto coffee name from the in-stock list." },
+                moment: { type: "string", description: "One of the shot's moments listed under shot_type." },
+              },
+            },
+            aspect: { type: "string", enum: [...AD_ASPECTS], description: "feed_portrait (4:5, default) or feed_square (1:1) for the feed; story (9:16) for stories." },
+            scene_brief: { type: "string", description: "Optional: at most one English sentence of context for the shot, never a new scene." },
+          },
+          required: ["title", "ad_text_he", "shot_type"],
         },
       }, {
         name: "queue_organic_task",
@@ -3423,6 +3453,20 @@ ${postsBlock}
           let resultData: any = null;
           if (tu.name === "draft_meta_campaign") {
             try {
+              // A make_ad_image render → its public URL. Refused before any
+              // Meta call when the image isn't ready or the inputs conflict.
+              let imageUrl: string | undefined = tu.input.image_url;
+              const visualTaskId = typeof tu.input.visual_task_id === "string" ? tu.input.visual_task_id.trim() : "";
+              let refusal = "";
+              if (visualTaskId) {
+                if (imageUrl || tu.input.existing_post) refusal = "pass only ONE of image_url, visual_task_id or existing_post";
+                else {
+                  const img = await resolveAdImageUrl(supabase as any, visualTaskId);
+                  if (img.ok) imageUrl = img.image_url;
+                  else refusal = `visual_task_id ${visualTaskId}: ${img.error}`;
+                }
+              }
+              if (refusal) throw Object.assign(new Error(refusal), { refusal: true });
               const draftRes = await fetch(`${SUPA_URL}/functions/v1/meta-ads-draft`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json", "Authorization": `Bearer ${SUPA_KEY}` },
@@ -3430,7 +3474,7 @@ ${postsBlock}
                   action: "create",
                   idea_id: tu.input.idea_id,
                   spec: tu.input,
-                  image_url: tu.input.image_url,
+                  image_url: imageUrl,
                   existing_post: tu.input.existing_post,
                   destination: tu.input.destination,
                 }),
@@ -3442,7 +3486,18 @@ ${postsBlock}
                 resultText = `Draft FAILED: ${resultData.error ?? "unknown error"}. Tell the owner what went wrong and propose a fix.`;
               }
             } catch (e: any) {
-              resultText = `Draft FAILED with exception: ${e?.message}`;
+              resultText = e?.refusal
+                ? `Draft NOT created: ${e.message}. Nothing was sent to Meta. Tell the owner.`
+                : `Draft FAILED with exception: ${e?.message}`;
+            }
+            toolCallsExecuted.push({ name: tu.name, input: tu.input, result: resultData });
+          } else if (tu.name === "make_ad_image") {
+            try {
+              const out = await queueAdImage(supabase as any, tu.input ?? {});
+              resultData = out.data;
+              resultText = out.text;
+            } catch (e: any) {
+              resultText = `Ad image FAILED with exception: ${e?.message}. Nothing was queued; tell the owner.`;
             }
             toolCallsExecuted.push({ name: tu.name, input: tu.input, result: resultData });
           } else if (tu.name === "queue_organic_task") {
