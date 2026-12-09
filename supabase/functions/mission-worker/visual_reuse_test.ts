@@ -1,5 +1,5 @@
 import { assertEquals, assertStringIncludes } from 'https://deno.land/std@0.168.0/testing/asserts.ts'
-import { unpostedVisualLabel, visibleProgressNotes, visualReuseReason } from './visual_reuse.ts'
+import { mustQueueThisStep, unpostedVisualLabel, visibleProgressNotes, visualReuseReason } from './visual_reuse.ts'
 
 const now = new Date('2026-11-26T00:03:00Z')
 
@@ -58,4 +58,10 @@ Deno.test('when no story is due, the last 12 notes show as before', () => {
   assertStringIncludes(out, '- note 14')
   assertEquals(out.includes('note 2\n'), false)
   assertEquals(visibleProgressNotes([], false), '(none yet)')
+})
+
+Deno.test('a due story with nothing rendering must be queued, not noted', () => {
+  assertEquals(mustQueueThisStep(true, 0), true)
+  assertEquals(mustQueueThisStep(true, 1), false)   // its visual is rendering: waiting is right
+  assertEquals(mustQueueThisStep(false, 0), false)  // story done: note/feed logic as before
 })

@@ -74,3 +74,16 @@ export function visibleProgressNotes(notes: string[], storyDue: boolean): string
     ...guards.map(n => `- ${n}`),
   ].join('\n')
 }
+
+/**
+ * Whether this step must act rather than note. True when today's story is
+ * still due and nothing of the mission's is rendering: the step's job is then
+ * to queue (the story visual, or the post for a finished one), never to wait.
+ * gemini-2.5-flash, thinking off, makes ONE tool call per step, and from
+ * 2026-12-03 it kept choosing note_progress ("I will queue today's story…")
+ * over queue_subtask, so the story was planned on every tick and never queued.
+ * On such a step the model is offered queue_subtask alone.
+ */
+export function mustQueueThisStep(storyDue: boolean, inflight: number): boolean {
+  return storyDue && inflight === 0
+}
