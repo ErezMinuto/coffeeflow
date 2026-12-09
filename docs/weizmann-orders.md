@@ -46,7 +46,7 @@ Statuses: `pending_confirm → creating_quote → quote_sent → po_received →
 | `RESEND_API_KEY`, `ANTHROPIC_API_KEY` | yes | already set |
 | `WEIZMANN_PO_INGEST_SECRET` | for the Gmail script | any long random string; the same value goes into the script's properties |
 | `WEIZMANN_FORM_URL` | no | default `https://coffeeflow-thaf.vercel.app/weizmann`; the confirm link points here |
-| `WEIZMANN_PO_EMAIL` | no | address requesters send POs to (default `info@minuto.co.il`) |
+| `WEIZMANN_PO_EMAIL` | no | address requesters send POs to, and where the "PO arrived" email goes on every new PO (default `info@minuto.co.il`) |
 
 ## Gmail → PO intake (Google Apps Script)
 

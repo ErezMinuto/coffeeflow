@@ -315,10 +315,46 @@ async function handlePoIngest(
   if (orderId && !(await attachPo(supabase, orderId, po.id, fields.po_number!))) {
     // The order moved on meanwhile (cancelled, or another PO won the race).
     await supabase.from("weizmann_pos").update({ status: "needs_review", order_id: null, match_notes: "ההזמנה כבר לא ממתינה להז״ר" }).eq("id", po.id);
-    po.status = "needs_review"; po.order_id = null;
+    po.status = "needs_review"; po.order_id = null; po.match_notes = "ההזמנה כבר לא ממתינה להז״ר";
   }
-  log.info("po.ingested", orderId ? "PO matched to an open quote" : "PO needs review", { po_id: po.id, source, matched: !!orderId, candidates: m.candidates.length });
+  const notified = await notifyPo(supabase, { source, po_number: fields.po_number, total: fields.total, requester_name: fields.requester_name, status: po.status, order_id: po.order_id, notes: po.match_notes, target_order_id: target?.id ?? null, extract_error: extractError });
+  log.info("po.ingested", po.order_id ? "PO matched to an open quote" : "PO needs review", { po_id: po.id, source, matched: !!po.order_id, candidates: m.candidates.length, notified });
   return json({ ok: true, po });
+}
+
+// Tell the office a PO arrived: attached and ready to invoice, or waiting for a check.
+const SOURCE_LABEL = { customer: "המזמין/ה העלה/תה דרך הקישור", upload: "הועלתה ב־CoffeeFlow", email: "התקבלה במייל" } as const;
+async function notifyPo(supabase: Supa, p: {
+  source: "upload" | "email" | "customer"; po_number: string | null; total: number | null; requester_name: string | null;
+  status: string; order_id: string | null; notes: string | null; target_order_id: string | null; extract_error: string | null;
+}): Promise<string> {
+  const orderRef = p.order_id ?? p.target_order_id;
+  const { data: o } = orderRef
+    ? await supabase.from("weizmann_orders").select("requester_name,total,quote_doc_no").eq("id", orderRef).maybeSingle()
+    : { data: null };
+  const matched = p.status === "matched" && !!p.order_id;
+  const staffUrl = FORM_URL.replace(/\/weizmann$/, "/weizmann-orders");
+  const row = (k: string, v: unknown) => v == null || v === "" ? "" : `<tr><td style="color:#5d6b73;padding:2px 12px 2px 0">${k}</td><td>${esc(v)}</td></tr>`;
+  const html = emailShell(
+    `<p><strong>${matched ? "הזמנת רכש שויכה להצעת מחיר. אפשר להפיק חשבונית מס." : "הזמנת רכש ממתינה לבדיקה."}</strong></p>` +
+    `<table style="font-size:14px">` +
+    row("מספר הזמנת רכש", p.po_number ?? "לא זוהה") +
+    row("סכום בהז״ר", p.total != null ? shekel(p.total) : "לא זוהה") +
+    row("מזמין/ה בהז״ר", p.requester_name) +
+    row("הצעת מחיר", o?.quote_doc_no) +
+    row("הזמנה", o ? `${o.requester_name}, ${shekel(Number(o.total))}` : null) +
+    row("מקור", SOURCE_LABEL[p.source]) +
+    (matched ? "" : row("סיבה", p.extract_error ? "לא הצלחנו לקרוא את הקובץ" : p.notes ?? "לא נמצאה הצעת מחיר תואמת")) +
+    `</table>` + button(staffUrl, "למעקב ההזמנות"),
+  );
+  return await sendOwnerEmail({
+    to: PO_EMAIL,
+    fromName: "CoffeeFlow",
+    subject: matched
+      ? `הז״ר ${p.po_number} התקבלה${o?.quote_doc_no ? ` · הצעה ${o.quote_doc_no}` : ""} · מוכן לחשבונית`
+      : `הז״ר ממתינה לבדיקה${p.po_number ? ` · ${p.po_number}` : ""}`,
+    html,
+  });
 }
 
 // ── public: the requester uploads their PO through the quote email's link ───
