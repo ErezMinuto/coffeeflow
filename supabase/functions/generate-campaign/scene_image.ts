@@ -50,8 +50,16 @@ export async function fetchRef(url: string): Promise<{ mime: string; data: strin
   return { mime, data: b64(bytes) };
 }
 
-export function sceneRules(count: number): string {
-  return `Hard rules: show all ${count} bag${count > 1 ? "s" : ""} from the references, each exactly once, every bag SEALED and upright or lying flat (never open, torn or spilling). Each bag keeps its exact proportions, stag logo, "MINUTO Café Roastery" wordmark and label artwork; do not redraw, simplify or invent label text. Any loose coffee beans are medium-roasted, light-cinnamon brown, not black or oily. No people, no hands, no added text, numbers, prices, signs or logos anywhere except what is printed on the real bags. Everything in sharp focus, no heavy background blur. Premium, warm, natural photography for a specialty coffee roastery's email. Wide 16:9 frame.`;
+// Frames Nano Banana Pro renders that a caller here uses. A 1.91:1 ad is
+// rendered 16:9 and cropped by the caller (Gemini has no 1.91:1 option).
+export type SceneRatio = "16:9" | "1:1";
+const FRAME_WORDS: Record<SceneRatio, string> = {
+  "16:9": "Wide 16:9 frame.",
+  "1:1": "Square 1:1 frame.",
+};
+
+export function sceneRules(count: number, ratio: SceneRatio = "16:9", medium = "email"): string {
+  return `Hard rules: show all ${count} bag${count > 1 ? "s" : ""} from the references, each exactly once, every bag SEALED and upright or lying flat (never open, torn or spilling). Each bag keeps its exact proportions, stag logo, "MINUTO Café Roastery" wordmark and label artwork; do not redraw, simplify or invent label text. Any loose coffee beans are medium-roasted, light-cinnamon brown, not black or oily. No people, no hands, no added text, numbers, prices, signs or logos anywhere except what is printed on the real bags. Everything in sharp focus, no heavy background blur. Premium, warm, natural photography for a specialty coffee roastery's ${medium}. ${FRAME_WORDS[ratio]}`;
 }
 
 export function checkPrompt(names: string[]): string {
@@ -63,6 +71,7 @@ FAIL the image if ANY of these is true:
 - the product name printed on a bag is misspelled, hidden or cut off, or differs from the name printed on its reference bag
 - a bag's label artwork or colours clearly differ from its reference (ignore the tiny fine-print lines; they are always unreadable and do not count)
 - a bag is open, torn or spilling
+- any text or logo on a bag is mirrored, reversed or upside down
 - there are people or hands, or any added text, numbers, prices or logos outside the bags
 Reply with JSON only: {"pass": true|false, "issues": ["short reason", ...]}`;
 }
@@ -101,6 +110,17 @@ export async function generateSceneImage(opts: {
   supabaseUrl: string;
   // deno-lint-ignore no-explicit-any
   supabase: any;
+  // Defaults keep the email behaviour: 16:9, "email", scenes/<date>-<uuid>,
+  // the 100 s chat-turn budget, the image uploaded as rendered.
+  ratio?: SceneRatio;
+  medium?: string;
+  /** Extra framing rule appended after the hard rules (e.g. a crop-safe zone). */
+  frameNote?: string;
+  /** Storage path without extension; the extension follows the uploaded type. */
+  pathBase?: string;
+  budgetMs?: number;
+  /** Runs on a render that passed the label check, before upload (crop, re-encode). */
+  postProcess?: (bytes: Uint8Array, mime: string) => Promise<{ bytes: Uint8Array; mime: string }>;
 }): Promise<SceneResult> {
   const { bags, geminiKey } = opts;
   const brief = opts.sceneBrief.trim().slice(0, 600);
@@ -120,16 +140,19 @@ export async function generateSceneImage(opts: {
     refParts.push({ inline_data: { mime_type: refs[i].mime, data: refs[i].data } });
   });
   const names = bags.map((b) => b.name);
+  const ratio = opts.ratio ?? "16:9";
+  const rules = sceneRules(bags.length, ratio, opts.medium) + (opts.frameNote ? ` ${opts.frameNote}` : "");
+  const budget = opts.budgetMs ?? BUDGET_MS;
   const started = Date.now();
   const issues: string[] = [];
   let attempts = 0;
 
-  while (attempts < MAX_SCENE_ATTEMPTS && Date.now() - started < BUDGET_MS) {
+  while (attempts < MAX_SCENE_ATTEMPTS && Date.now() - started < budget) {
     attempts++;
     try {
       const out = await gemini(IMAGE_MODEL, geminiKey,
-        [...refParts, { text: `Scene: ${brief}\n\n${sceneRules(bags.length)}` }],
-        { responseModalities: ["IMAGE", "TEXT"], imageConfig: { aspectRatio: "16:9" } }, 90_000);
+        [...refParts, { text: `Scene: ${brief}\n\n${rules}` }],
+        { responseModalities: ["IMAGE", "TEXT"], imageConfig: { aspectRatio: ratio } }, 90_000);
       const img = out.map((p) => p.inlineData || p.inline_data).find((d) => d?.data && String(d.mimeType || d.mime_type).startsWith("image/"));
       if (!img) { issues.push(`attempt ${attempts}: no image returned`); continue; }
       const mime = String(img.mimeType || img.mime_type);
@@ -140,10 +163,13 @@ export async function generateSceneImage(opts: {
       const verdict = parseCheck(verdictParts.map((p) => p.text || "").join(""));
       if (!verdict.pass) { issues.push(`attempt ${attempts}: ${verdict.issues.join("; ") || "failed the label check"}`); continue; }
 
-      const ext = mime.includes("png") ? "png" : "jpg";
-      const path = `scenes/${new Date().toISOString().slice(0, 10)}-${crypto.randomUUID()}.${ext}`;
-      const bytes = Uint8Array.from(atob(img.data), (c) => c.charCodeAt(0));
-      const { error } = await opts.supabase.storage.from("marketing").upload(path, bytes, { contentType: mime, upsert: false });
+      let bytes: Uint8Array = Uint8Array.from(atob(img.data), (c) => c.charCodeAt(0));
+      let outMime = mime;
+      if (opts.postProcess) ({ bytes, mime: outMime } = await opts.postProcess(bytes, mime));
+      const ext = outMime.includes("png") ? "png" : "jpg";
+      const base = opts.pathBase ?? `scenes/${new Date().toISOString().slice(0, 10)}-${crypto.randomUUID()}`;
+      const path = `${base}.${ext}`;
+      const { error } = await opts.supabase.storage.from("marketing").upload(path, bytes, { contentType: outMime, upsert: false });
       if (error) { issues.push(`attempt ${attempts}: upload failed: ${error.message}`); break; }
       const { data } = opts.supabase.storage.from("marketing").getPublicUrl(path);
       return { url: data?.publicUrl ?? null, attempts, issues };
