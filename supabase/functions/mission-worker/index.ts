@@ -19,7 +19,7 @@ import { isServiceCaller, unauthorized } from '../_shared/service_caller.ts'
 import { runLogged } from '../_shared/run_logged.ts'
 import { createSupabase, insertTasks } from '../seo-agent/db.ts'
 import { updateIfOwned } from './ownership.ts'
-import { unpostedVisualLabel, visualReuseReason } from './visual_reuse.ts'
+import { mustQueueThisStep, unpostedVisualLabel, visibleProgressNotes, visualReuseReason } from './visual_reuse.ts'
 import { isAdImageBrief } from '../_shared/ad_image_purpose.ts'
 import {
   callClaude,
@@ -640,6 +640,18 @@ serve(runLogged('mission-worker', async (req, log) => {
 
   // ── 3. ONE reasoning step ───────────────────────────────────────────
   const system = buildMissionSystemPrompt(inflight, isDailyIgCadence)
+  // While today's story is still due, the model's OWN earlier notes are not
+  // shown. Once one says "today's story is done" the model believes it over
+  // the database counts: 2026-12-08..09 it re-wrote that note on ~250 ticks
+  // and queued nothing, and an explicit "that note is WRONG" line in the
+  // cadence block did not move it. The guard notes this worker writes itself
+  // (all start with "(", e.g. "(did NOT queue the story visual — …)") stay,
+  // so the model still learns why its last attempt was refused.
+  const storyDue = !!cadence && cadence.storyRemainingToday > 0
+  const notesBlock = visibleProgressNotes(state.progress_notes ?? [], storyDue)
+  // A due story with nothing rendering: this step queues (see mustQueueThisStep).
+  const mustQueue = mustQueueThisStep(storyDue, inflight)
+  const stepTools = mustQueue ? TOOLS.filter(t => t.name === 'queue_subtask') : TOOLS
   const userMsg =
     `MISSION OBJECTIVE:\n${mission.objective}\n\n` +
     calendarBlock +
@@ -647,13 +659,18 @@ serve(runLogged('mission-worker', async (req, log) => {
     igCadenceBlock +
     (isDailyIgCadence ? renderRecentScenesBlock(recentIgScenes) : '') +
     `STEP ${mission.steps_taken + 1} of max ${mission.max_steps}.\n\n` +
-    `PROGRESS NOTES SO FAR:\n${(state.progress_notes ?? []).slice(-12).map(n => `- ${n}`).join('\n') || '(none yet)'}\n\n` +
+    `PROGRESS NOTES SO FAR:\n${notesBlock}\n\n` +
     `SUB-TASKS YOU'VE QUEUED (${inflight} still in-flight):\n${subtaskSummary}\n\n` +
     `=== MINUTO COFFEE LINEUP (the ONLY products to feature — copy an EXACT name into products_to_mention; products_to_mention[0] becomes the article's banner hero bag. Never invent a name or feature anything not on this list) ===\n${catalogBlock}\n\n` +
     `=== SEARCH DEMAND — top GSC keywords, last 30d (what real people search; ground topic choices here) ===\n${gscBlock}\n\n` +
     `=== ALREADY PUBLISHED — blog posts, last 90d (do NOT re-write a topic we just covered) ===\n${recentBlock}\n\n` +
     `=== FEATURED ON INSTAGRAM — last ${IG_PRODUCT_REPEAT_DAYS}d (applies to FEED posts and BAG STORIES: do NOT feature any of these coffees again; pick a DIFFERENT bean so posts don't cannibalize. A story without a bag is EXEMPT — never block it on this list) ===\n${recentIgBlock}\n\n` +
-    `Decide the SINGLE next move toward the objective. If sub-tasks are still in-flight and you have nothing independent to do, note_progress and wait. If the objective is met, complete_mission.`
+    (mustQueue
+      ? `THIS STEP MUST QUEUE: today's story is still due and nothing is rendering, so call queue_subtask now — the instagram_post for a COMPLETED story visual listed above if there is one, otherwise today's story visual_generation (aspect:"story"). note_progress is not available this step.\n\n`
+      : '') +
+    (mustQueue
+      ? `Call queue_subtask now for today's story.`
+      : `Decide the SINGLE next move toward the objective. If sub-tasks are still in-flight and you have nothing independent to do, note_progress and wait. If the objective is met, complete_mission.`)
 
   let res
   try {
@@ -662,7 +679,7 @@ serve(runLogged('mission-worker', async (req, log) => {
       model:       MODEL_ORCHESTRATOR,
       system,
       messages:    [{ role: 'user', content: userMsg }] as ChatMessage[],
-      tools:       TOOLS,
+      tools:       stepTools,
       maxTokens:   3000,
       temperature: 0.4,
       timeoutMs:   110_000,
