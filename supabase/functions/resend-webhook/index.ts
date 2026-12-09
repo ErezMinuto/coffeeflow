@@ -20,6 +20,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.116.0";
 import { constantTimeEqual } from "../_shared/constant_time.ts";
 import { createLogger } from "../_shared/logger.ts";
 import { DEFAULT_INBOX, handleInboundInvoices, isForInbox } from "./inbound_invoices.ts";
+import { mirrorOptoutToResend, OPTOUT_CONFIG_KEY, parseOptoutConfig } from "./resend_optout.ts";
 
 const SUPA_URL              = Deno.env.get("SUPABASE_URL")              ?? "";
 const SUPA_KEY              = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
@@ -93,6 +94,33 @@ const STAT_COLUMN: Record<string, string> = {
   clicked: "click_count",
   bounced: "bounce_count",
 };
+
+// Marks a complained / hard-bounced contact unsubscribed in Resend too, behind
+// ops_profile 'resend_optout_mirror' (missing row = off, dry_run by default).
+// Logs Resend's previous flag to system_logs, which is the undo record.
+async function mirrorOptout(email: string, reason: string, resendEmailId: string): Promise<void> {
+  const { data: cfgRow, error: cfgErr } = await supabase
+    .from("ops_profile").select("value").eq("key", OPTOUT_CONFIG_KEY).maybeSingle();
+  if (cfgErr) {
+    console.error("resend_optout_mirror: ops_profile read failed:", cfgErr.message);
+    return;
+  }
+  const cfg = parseOptoutConfig(cfgRow?.value);
+  if (!cfg.enabled) return;
+  const log = createLogger("resend-webhook");
+  const r = await mirrorOptoutToResend(email, cfg, { apiKey: RESEND_API_KEY });
+  const summary = {
+    email, reason, resend_email_id: resendEmailId, dry_run: cfg.dryRun,
+    outcome: r.outcome, previous_unsubscribed: r.previous,
+  };
+  if (r.outcome === "error") {
+    log.error("optout.mirror_failed", r.error ?? "Resend opt-out mirror failed", summary);
+    await log.finish("error", summary);
+  } else {
+    log.info(`optout.${r.outcome}`, `Resend opt-out mirror: ${r.outcome}`, summary);
+    await log.finish("success", summary);
+  }
+}
 
 serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -271,26 +299,29 @@ serve(async (req) => {
       }
     }
 
-    // 6. Auto-unsubscribe on complaint
-    if (eventType === "complained" && recipientEmail) {
-      console.log("Auto-unsubscribing complained email:", recipientEmail);
+    // 6. Auto-unsubscribe on a complaint or a hard bounce.
+    // Resend sends "Permanent" / "Transient"; compare case-insensitively
+    // (a case-sensitive check never matched, so hard bounces stayed opted in).
+    const bounceType = String(data.bounce?.type || "").toLowerCase();
+    const optOutReason =
+      eventType === "complained" ? "complaint"
+      : eventType === "bounced" && (bounceType === "hard" || bounceType === "permanent") ? "hard_bounce"
+      : null;
+    if (optOutReason && recipientEmail) {
+      const email = recipientEmail.toLowerCase().trim();
+      console.log(`Auto-unsubscribing (${optOutReason}):`, recipientEmail);
       await supabase
         .from("marketing_contacts")
         .update({ opted_in: false, updated_at: new Date().toISOString() })
-        .eq("email", recipientEmail.toLowerCase().trim());
-    }
+        .eq("email", email);
 
-    // 7. Auto-unsubscribe on hard bounce
-    if (eventType === "bounced" && recipientEmail) {
-      // Resend sends "Permanent" / "Transient"; compare case-insensitively
-      // (a case-sensitive check never matched, so hard bounces stayed opted in).
-      const bounceType = String(data.bounce?.type || "").toLowerCase();
-      if (bounceType === "hard" || bounceType === "permanent") {
-        console.log("Auto-unsubscribing hard-bounced email:", recipientEmail);
-        await supabase
-          .from("marketing_contacts")
-          .update({ opted_in: false, updated_at: new Date().toISOString() })
-          .eq("email", recipientEmail.toLowerCase().trim());
+      // 7. Mirror it into Resend (ops_profile 'resend_optout_mirror', see
+      // resend_optout.ts). Best-effort: a throw here (logger, config read)
+      // must not turn into a 500, which would make Resend retry the event.
+      try {
+        await mirrorOptout(email, optOutReason, resendEmailId);
+      } catch (e) {
+        console.error("resend_optout_mirror: aborted:", (e as Error)?.message ?? e);
       }
     }
 
