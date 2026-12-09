@@ -99,8 +99,10 @@ export async function queueAdImage(supabase: Db, input: Record<string, unknown>)
   return {
     text: `Ad image queued (visual_task_id ${id}, ${built.brief.aspect}${built.note ? `; ${built.note}` : ""}). ` +
       `It renders in about 3-5 minutes on the Instagram image pipeline, with visual QA. It is NOT posted anywhere. ` +
-      `It appears under "Ad images" in your live data on a later turn, with its link: show the owner that link and get their yes on the image ` +
-      `before you pass visual_task_id to draft_meta_campaign.`,
+      `You CANNOT tell the owner when it is ready: you only run when they write. The chat shows a card under your reply that ` +
+      `updates by itself and displays the image when it is done, with approve / another-image buttons. Tell the owner exactly that ` +
+      `("the image will appear right here in the chat in a few minutes"); never say you will update them, notify them or come back. ` +
+      `On a later turn it also appears under "Ad images" in your live data: only after the owner's yes on the image, pass visual_task_id to draft_meta_campaign.`,
     data: { ok: true, kind: "ad_image", visual_task_id: id },
   };
 }

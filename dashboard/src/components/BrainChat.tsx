@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useApp } from '../lib/context'
 import { Send, Loader2, ExternalLink, CheckCircle2, AlertCircle } from 'lucide-react'
+import { AdImageCard } from './AdImageCard'
 
 interface ToolCall { name: string; input: any; result: any }
 interface Msg { role: 'user' | 'assistant'; content: string; tools?: ToolCall[] }
@@ -16,7 +17,7 @@ const CHIP_LINK = `${CHIP} transition-[background-color,transform] duration-150 
 // Renders the outcome of a tool the brain fired (Meta draft / Google draft /
 // organic queue). Read-only tools render nothing — their result is already in
 // the brain's own reply.
-function ToolChip({ t }: { t: ToolCall }) {
+function ToolChip({ t, onDraft }: { t: ToolCall; onDraft: (text: string) => void }) {
   const r = t.result
   if (t.name === 'draft_meta_campaign' && r?.ok && r?.edit_url) {
     return (
@@ -56,14 +57,11 @@ function ToolChip({ t }: { t: ToolCall }) {
       </Link>
     )
   }
-  // make_ad_image: a render for a Meta ad, never posted. The brain shares the
-  // link once it is ready (a few minutes later), so the chip has none.
-  if (t.name === 'make_ad_image' && r?.ok) {
-    return (
-      <span className={CHIP}>
-        <CheckCircle2 size={14} aria-hidden="true" className="text-ok shrink-0" /> תמונה למודעה בהכנה · מוכנה בעוד כמה דקות
-      </span>
-    )
+  // make_ad_image: a render for a Meta ad, never posted. The brain only runs
+  // when the owner writes, so it cannot announce the finished image itself:
+  // the card watches the render and shows the image here when it is ready.
+  if (t.name === 'make_ad_image' && r?.ok && typeof r?.visual_task_id === 'string') {
+    return <AdImageCard taskId={r.visual_task_id} onDraft={onDraft} />
   }
   if (t.name === 'queue_organic_task') {
     return (
@@ -101,6 +99,13 @@ export function BrainChat() {
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`
   }, [input])
   useEffect(() => { localStorage.setItem(STORAGE_KEY, JSON.stringify(messages.slice(-40))) }, [messages])
+
+  // A card's button fills the composer; nothing is sent until the owner presses send.
+  function draftReply(text: string) {
+    if (loading) return
+    setInput(text)
+    inputRef.current?.focus()
+  }
 
   async function send() {
     const q = input.trim()
@@ -180,7 +185,7 @@ export function BrainChat() {
                 }`}>
                   {m.content}
                   {m.tools && m.tools.length > 0 && (
-                    <div className="whitespace-normal">{m.tools.map((t, j) => <ToolChip key={j} t={t} />)}</div>
+                    <div className="whitespace-normal">{m.tools.map((t, j) => <ToolChip key={j} t={t} onDraft={draftReply} />)}</div>
                   )}
                 </div>
               )}
