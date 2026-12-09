@@ -1,6 +1,6 @@
 import { assert, assertEquals } from "https://deno.land/std@0.168.0/testing/asserts.ts";
 import {
-  applyBulkPricing, type CatalogRow, convertBody, findDoc, isWeizmannEmail, matchPo, mflowDate, normalisePhone, normalisePoNumber,
+  applyBulkPricing, type CatalogRow, convertBody, findDoc, isWeizmannEmail, matchPo, matchPoForOrder, mflowDate, normalisePhone, normalisePoNumber,
   quoteBody, sellNotes, SHIPPING_PRODUCT_ID, totals, validateRequest, WEIZMANN_CONTACT_ID,
 } from "./logic.ts";
 
@@ -180,4 +180,15 @@ Deno.test("applyBulkPricing never raises a price", () => {
     variations: [{ variation_id: null, name: "", price_inc_tax: 10 }], bulk_group: "g", bulk_min_qty: 1, bulk_price: 12 };
   const out = applyBulkPricing([{ product_id: 7, variation_id: null, name: "x", variation_name: null, qty: 5, unit_price: 10 }], [row]);
   assertEquals(out[0].unit_price, 10);
+});
+
+Deno.test("matchPoForOrder: customer upload attaches on PO number + exact total; name not required", () => {
+  const order = { id: "o1", requester_name: "נועה לוי", total: 266 };
+  assertEquals(matchPoForOrder({ po_number: "4500871236", total: 266, requester_name: null }, order).order_id, "o1");
+  assertEquals(matchPoForOrder({ po_number: "4500871236", total: 266, requester_name: "someone else" }, order).order_id, "o1");
+  const wrongTotal = matchPoForOrder({ po_number: "4500871236", total: 270, requester_name: null }, order);
+  assertEquals(wrongTotal.order_id, null);
+  assertEquals(wrongTotal.candidates, ["o1"]);
+  assertEquals(matchPoForOrder({ po_number: null, total: 266, requester_name: null }, order).order_id, null);
+  assertEquals(matchPoForOrder({ po_number: "4500871236", total: null, requester_name: null }, order).order_id, null);
 });

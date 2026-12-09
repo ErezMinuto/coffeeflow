@@ -120,7 +120,7 @@ function PoReview({ po, openOrders, onDone }) {
     <div className="wz-review">
       <div className="wz-review-head">
         <b>{po.email_subject || 'הז״ר שהועלתה'}</b>
-        <span className="meta">{day(po.created_at)} · {po.source === 'email' ? `מהמייל${po.email_from ? ` (${po.email_from})` : ''}` : 'העלאה ידנית'}</span>
+        <span className="meta">{day(po.created_at)} · {po.source === 'email' ? `מהמייל${po.email_from ? ` (${po.email_from})` : ''}` : po.source === 'customer' ? 'הועלתה ע״י המזמין/ה דרך הקישור' : 'העלאה ידנית'}</span>
       </div>
       <dl className="wz-kv">
         <dt>מס׳ הז״ר</dt><dd dir="ltr">{po.po_number || '—'}</dd>

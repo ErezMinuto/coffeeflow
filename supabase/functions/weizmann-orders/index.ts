@@ -11,6 +11,9 @@
  *                                   → stores the order, emails a confirm link
  *                                     (only @weizmann.ac.il addresses)
  *   confirm  {token}                → creates the MFlow quotation, emails its PDF
+ *                                     and a private PO-upload link for that order
+ *   po_upload {token, filename, data(base64 PDF)}
+ *                                   → the requester uploads the PO for their order
  *
  * PO intake (staff, or the Gmail Apps Script with x-po-ingest-secret):
  *   po_ingest {filename, data(base64 PDF), email_from?, email_subject?}
@@ -38,7 +41,7 @@ import { constantTimeEqual } from "../_shared/constant_time.ts";
 import { sendOwnerEmail } from "../_shared/email.ts";
 import { claudeBody, claudeHeaders, claudeText } from "../_shared/claude.ts";
 import {
-  type CatalogRow, convertBody, findDoc, matchPo, normalisePoNumber, quoteBody, sellNotes, validateRequest,
+  type CatalogRow, convertBody, findDoc, matchPo, matchPoForOrder, normalisePoNumber, quoteBody, sellNotes, validateRequest,
 } from "./logic.ts";
 
 const SUPA_URL      = Deno.env.get("SUPABASE_URL") ?? "";
@@ -61,7 +64,7 @@ const CORS = {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
 
-const PUBLIC_ACTIONS = new Set(["catalog", "request", "confirm"]);
+const PUBLIC_ACTIONS = new Set(["catalog", "request", "confirm", "po_upload"]);
 const STAFF_ACTIONS  = new Set(["po_ingest", "assign_po", "ignore_po", "issue_invoice", "mark_invoice_sent", "mark_shipped", "cancel", "po_file_url", "refresh_catalog"]);
 
 // ── MFlow: 30 req/min with a penalty cooldown, so keep a 2.2 s gap ──────────
@@ -209,9 +212,11 @@ async function handleConfirm(supabase: Supa, log: Logger, body: Record<string, u
     return json({ ok: false, error: "quote_failed" }, 502);
   }
   const doc = findDoc(sell, "quotation");
+  const uploadToken = randomToken();
   await supabase.from("weizmann_orders").update({
     status: "quote_sent", mflow_sell_id: sell.id, quote_doc_no: doc?.no ?? null, quote_doc_url: doc?.url ?? null,
     quote_sent_at: new Date().toISOString(), confirm_token_hash: null, updated_at: new Date().toISOString(), last_error: null,
+    po_upload_token_hash: await sha256Hex(new TextEncoder().encode(uploadToken)),
   }).eq("id", o.id);
 
   const sent = await sendOwnerEmail({
@@ -221,7 +226,9 @@ async function handleConfirm(supabase: Supa, log: Logger, body: Record<string, u
     html: emailShell(
       `<p>שלום ${esc(o.requester_name)},</p><p>הצעת המחיר מוכנה, על סך ${shekel(o.total)}.</p>` +
       (doc?.url ? button(doc.url, "להצעת המחיר (PDF)") : "") +
-      `<p>לאחר הפקת הזמנת רכש, יש להעביר אותה לכתובת ${esc(PO_EMAIL)}. המשלוח יגיע לבניין ${esc(o.building)}, קומה ${esc(o.floor)}, חדר ${esc(o.room)}.</p>`,
+      `<p>לאחר הפקת הזמנת רכש, אפשר להעלות אותה כאן:</p>${button(`${FORM_URL}?po=${uploadToken}`, "העלאת הזמנת הרכש")}` +
+      `<p style="color:#5d6b73;font-size:13px">או לשלוח אותה לכתובת ${esc(PO_EMAIL)}.</p>` +
+      `<p>המשלוח יגיע לבניין ${esc(o.building)}, קומה ${esc(o.floor)}, חדר ${esc(o.room)}.</p>`,
     ),
   });
   log.info("quote.created", "MFlow quotation created", { order_id: o.id, sell_id: sell.id, doc_no: doc?.no, has_url: !!doc?.url, email: sent });
@@ -259,13 +266,16 @@ async function readPo(b64: string): Promise<{ po_number: string | null; total: n
   return { po_number: normalisePoNumber(v.po_number), total, requester_name: name, raw: raw.slice(0, 2000) };
 }
 
-async function handlePoIngest(supabase: Supa, log: Logger, body: Record<string, unknown>, source: "upload" | "email") {
+async function handlePoIngest(
+  supabase: Supa, log: Logger, body: Record<string, unknown>, source: "upload" | "email" | "customer",
+  target?: { id: string; requester_name: string; total: number },
+) {
   const bytes = typeof body.data === "string" ? fromBase64(body.data) : null;
   if (!bytes || bytes.length < 5 || bytes.length > 10 * 1024 * 1024) return json({ ok: false, error: "need a PDF up to 10 MB" }, 400);
   if (!(bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46)) return json({ ok: false, error: "not a PDF" }, 400);
 
   const sha = await sha256Hex(bytes);
-  const { data: dup } = await supabase.from("weizmann_pos").select("id,status,order_id").eq("file_sha256", sha).maybeSingle();
+  const { data: dup } = await supabase.from("weizmann_pos").select("id,status,order_id,target_order_id").eq("file_sha256", sha).maybeSingle();
   if (dup) return json({ ok: true, duplicate: true, po: dup });
 
   const path = `${new Date().toISOString().slice(0, 7)}/${sha.slice(0, 16)}.pdf`;
@@ -277,8 +287,12 @@ async function handlePoIngest(supabase: Supa, log: Logger, body: Record<string, 
   try { fields = await readPo(body.data as string); }
   catch (e) { extractError = e instanceof Error ? e.message : String(e); log.error("po.extract_failed", "Claude could not read the PO", {}, e); }
 
-  const { data: open } = await supabase.from("weizmann_orders").select("id,requester_name,total").eq("status", "quote_sent");
-  const m = matchPo(fields, (open ?? []).map((o: any) => ({ id: o.id, requester_name: o.requester_name, total: Number(o.total) })));
+  let m;
+  if (target) m = matchPoForOrder(fields, target);
+  else {
+    const { data: open } = await supabase.from("weizmann_orders").select("id,requester_name,total").eq("status", "quote_sent");
+    m = matchPo(fields, (open ?? []).map((o: any) => ({ id: o.id, requester_name: o.requester_name, total: Number(o.total) })));
+  }
 
   // A PO number already used on another order is never matched again.
   let notes = m.notes;
@@ -294,12 +308,40 @@ async function handlePoIngest(supabase: Supa, log: Logger, body: Record<string, 
     file_path: path, file_sha256: sha, po_number: fields.po_number, po_total: fields.total, requester_name: fields.requester_name,
     extraction: { raw: fields.raw, error: extractError, candidates: m.candidates },
     status: orderId ? "matched" : "needs_review", order_id: orderId, match_notes: notes.join(" · ") || null,
+    target_order_id: target?.id ?? null,
   }).select("id,status,order_id,match_notes").single();
   if (error) throw new Error(`insert po: ${error.message}`);
 
-  if (orderId) await attachPo(supabase, orderId, po.id, fields.po_number!);
+  if (orderId && !(await attachPo(supabase, orderId, po.id, fields.po_number!))) {
+    // The order moved on meanwhile (cancelled, or another PO won the race).
+    await supabase.from("weizmann_pos").update({ status: "needs_review", order_id: null, match_notes: "ההזמנה כבר לא ממתינה להז״ר" }).eq("id", po.id);
+    po.status = "needs_review"; po.order_id = null;
+  }
   log.info("po.ingested", orderId ? "PO matched to an open quote" : "PO needs review", { po_id: po.id, source, matched: !!orderId, candidates: m.candidates.length });
   return json({ ok: true, po });
+}
+
+// ── public: the requester uploads their PO through the quote email's link ───
+async function handlePoUpload(supabase: Supa, log: Logger, body: Record<string, unknown>) {
+  const token = typeof body.token === "string" ? body.token.trim() : "";
+  if (!/^[0-9a-f]{64}$/.test(token)) return json({ ok: false, error: "bad_token" }, 400);
+  const { data: o } = await supabase.from("weizmann_orders")
+    .select("id,status,requester_name,total,quote_doc_no")
+    .eq("po_upload_token_hash", await sha256Hex(new TextEncoder().encode(token))).maybeSingle();
+  if (!o) return json({ ok: false, error: "bad_token" }, 404);
+  if (["po_received", "invoicing", "invoiced", "shipped"].includes(o.status)) return json({ ok: true, already: true });
+  if (o.status !== "quote_sent") return json({ ok: false, error: "closed" }, 409);
+
+  const { count } = await supabase.from("weizmann_pos").select("id", { count: "exact", head: true }).eq("target_order_id", o.id);
+  if ((count ?? 0) >= 5) return json({ ok: false, error: "rate_limited" }, 429);
+
+  const res = await handlePoIngest(supabase, log, body, "customer", { id: o.id, requester_name: o.requester_name, total: Number(o.total) });
+  const out = await res.json();
+  if (!out.ok) return json({ ok: false, error: out.error === "not a PDF" ? "not_pdf" : out.error?.startsWith("need a PDF") ? "bad_file" : "error" }, res.status);
+  // Tell the requester only what they need: attached, or received for a check.
+  const matched = out.po?.status === "matched" && out.po?.order_id === o.id;
+  if (out.duplicate && out.po?.target_order_id !== o.id && out.po?.order_id !== o.id) return json({ ok: false, error: "duplicate_other" }, 409);
+  return json({ ok: true, matched, quote_no: o.quote_doc_no });
 }
 
 async function attachPo(supabase: Supa, orderId: string, poId: string, poNumber: string): Promise<boolean> {
@@ -454,6 +496,7 @@ serve(async (req) => {
       case "catalog":         res = await handleCatalog(supabase); break;
       case "request":         res = await handleRequest(supabase, log, body); break;
       case "confirm":         res = await handleConfirm(supabase, log, body); break;
+      case "po_upload":       res = await handlePoUpload(supabase, log, body); break;
       case "po_ingest":       res = await handlePoIngest(supabase, log, body, viaScript ? "email" : "upload"); break;
       case "assign_po":       res = await handleAssignPo(supabase, log, body); break;
       case "ignore_po":       await supabase.from("weizmann_pos").update({ status: "ignored" }).eq("id", String(body.po_id ?? "")).neq("status", "matched");

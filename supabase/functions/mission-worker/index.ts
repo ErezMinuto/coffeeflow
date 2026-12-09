@@ -19,7 +19,7 @@ import { isServiceCaller, unauthorized } from '../_shared/service_caller.ts'
 import { runLogged } from '../_shared/run_logged.ts'
 import { createSupabase, insertTasks } from '../seo-agent/db.ts'
 import { updateIfOwned } from './ownership.ts'
-import { visualReuseReason } from './visual_reuse.ts'
+import { unpostedVisualLabel, visualReuseReason } from './visual_reuse.ts'
 import {
   callClaude,
   MODEL_ORCHESTRATOR,
@@ -400,9 +400,9 @@ serve(runLogged('mission-worker', async (req, log) => {
   if (queuedIds.length > 0) {
     const { data: subs } = await supabase
       .from('seo_tasks')
-      .select('id, task_type, status, rationale, result_data, error_msg')
+      .select('id, task_type, status, rationale, result_data, error_msg, created_at, destination:brief_data->>destination')
       .in('id', queuedIds.slice(-30))
-    const rows = (subs ?? []) as Array<{ id: string; task_type: string; status: string; rationale: string | null; result_data: any; error_msg: string | null }>
+    const rows = (subs ?? []) as Array<{ id: string; task_type: string; status: string; rationale: string | null; result_data: any; error_msg: string | null; created_at: string | null; destination: string | null }>
     inflight = rows.filter(r => r.status === 'pending' || r.status === 'processing').length
 
     // Mark visuals that already have an instagram_post as SPENT, so the mission
@@ -432,6 +432,12 @@ serve(runLogged('mission-worker', async (req, log) => {
       const posted = postedVisuals.get(r.id)
       if (posted) return `- [${r.status}] ${r.task_type} (${r.id}) → ALREADY POSTED (${posted}). Spent: never queue another instagram_post for it.`
       const rd = r.result_data ?? {}
+      // A finished IG render with no post is NOT a story or a post. Labelled
+      // as such, never "(awaiting admin review)" — see unpostedVisualLabel.
+      if (r.task_type === 'visual_generation' && r.status === 'completed' &&
+          String(r.destination ?? rd.destination ?? '').toLowerCase() === 'ig_post') {
+        return `- [${r.status}] ${r.task_type} (${r.id}) — ${(r.rationale ?? '').slice(0, 70)} → ${unpostedVisualLabel(r.created_at, !!rd.review_required)}`
+      }
       // Surface the FAILURE REASON for failed tasks. Without this the mission
       // only saw "[failed] deep_research" with no cause, so it re-queued the
       // same malformed brief forever. Now it can read the gate error (e.g.
@@ -569,6 +575,12 @@ serve(runLogged('mission-worker', async (req, log) => {
       `Target: ${IG_STORY_PER_DAY} story PER DAY + ${IG_FEED_PER_WEEK_MIN}-${IG_FEED_PER_WEEK_MAX} feed posts PER WEEK (feeds spread across the week, max ${IG_FEED_MAX_PER_DAY}/day).\n` +
       `Today so far: ${c.storiesToday} story, ${c.feedsToday} feed. This week so far: ${c.feedsThisWeek} feed${c.igVisualsInFlight > 0 ? ` (+${c.igVisualsInFlight} IG visual(s) still rendering)` : ''}.\n` +
       `STILL NEEDED right now: ${c.storyRemainingToday} story today, ${feedLine}.\n` +
+      // The counts above come from the database; the model's own notes do not.
+      // On 2026-12-08..09 every tick re-read a note claiming "today's story is
+      // done" (a render from 12-07 that was never posted) and queued nothing.
+      (c.storyRemainingToday > 0
+        ? `⚠ Today's story is NOT done: no story instagram_post has been queued today (UTC ${new Date().toISOString().slice(0, 10)}). A rendered visual is not a story. These counts are authoritative — if an earlier progress note says today's story is done or awaiting review, that note is WRONG; ignore it and act on STILL NEEDED.\n`
+        : '') +
       capLine +
       orphanBlock +
       storyPolicy +
