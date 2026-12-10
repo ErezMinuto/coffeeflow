@@ -410,7 +410,7 @@ serve(runLogged('seo-worker-visual', async (req, log) => {
         sceneBrief:  workingSceneBrief,
         aspect,
         productName: brief.product_name,
-        signal:      AbortSignal.timeout(budget.hopMs()),
+        timeoutMs:   budget.hopMs(),
       })
       imageUrl       = rendered.url
       renderResponse = rendered.raw
@@ -810,11 +810,13 @@ async function handleShot(
     const attemptStart = Date.now()
     let res: Response
     try {
+      // budget_ms: visual-test caps each model call by what is left of it.
+      const hopMs = budget.hopMs()
       res = await fetch(`${SUPABASE_URL}/functions/v1/visual-test`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ANON_KEY}`, apikey: ANON_KEY },
-        body: JSON.stringify({ shot_type: shot.id, shot_slots: slots, aspect, exclude_photos: recent }),
-        signal: AbortSignal.timeout(budget.hopMs()),
+        body: JSON.stringify({ shot_type: shot.id, shot_slots: slots, aspect, exclude_photos: recent, budget_ms: hopMs }),
+        signal: AbortSignal.timeout(hopMs),
       })
     } catch (e: any) {
       qaAttempts.push({ attempt: a, render_error: `visual-test: ${e?.message ?? e}` })
@@ -981,7 +983,8 @@ async function handleArtDirected(
       const res = await fetch(`${SUPABASE_URL}/functions/v1/visual-test`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ANON_KEY}`, apikey: ANON_KEY },
-        body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs),
+        // budget_ms: visual-test caps each model call by what is left of it.
+        body: JSON.stringify({ ...body, budget_ms: timeoutMs }), signal: AbortSignal.timeout(timeoutMs),
       })
       return { ok: res.ok, status: res.status, json: await res.json().catch(() => ({})) as Record<string, unknown> }
     },
@@ -1136,7 +1139,9 @@ async function renderOnce(args: {
   sceneBrief:  string
   aspect:      string
   productName?: string
-  signal?:     AbortSignal
+  // The call's timeout; also sent as budget_ms so visual-test caps every
+  // model call inside it by what is left.
+  timeoutMs:   number
 }): Promise<{ url: string; raw: Record<string, unknown> }> {
   // BOTH modes now render through Gemini (visual-test). The bag is placed
   // by passing use_reference:true + product_name — visual-test resolves the
@@ -1148,14 +1153,14 @@ async function renderOnce(args: {
   // why bag renders kept failing QA and degrading to bagless images.
   const endpoint = 'visual-test'
   const body: Record<string, unknown> = args.renderMode === 'no_bag'
-    ? { scene_brief: args.sceneBrief, aspect: args.aspect, use_reference: false }
-    : { scene_brief: args.sceneBrief, aspect: args.aspect, use_reference: true, product_name: args.productName }
+    ? { scene_brief: args.sceneBrief, aspect: args.aspect, use_reference: false, budget_ms: args.timeoutMs }
+    : { scene_brief: args.sceneBrief, aspect: args.aspect, use_reference: true, product_name: args.productName, budget_ms: args.timeoutMs }
 
   const res = await fetch(`${SUPABASE_URL}/functions/v1/${endpoint}`, {
     method:  'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ANON_KEY}`, apikey: ANON_KEY },
     body:    JSON.stringify(body),
-    signal:  args.signal,
+    signal:  AbortSignal.timeout(args.timeoutMs),
   })
   const json = await res.json().catch(() => ({})) as Record<string, unknown>
   if (!res.ok || !json.url || typeof json.url !== 'string') {
@@ -1409,7 +1414,7 @@ async function renderCarouselSlideWithQA(
       sceneBrief:  guardedBrief,
       aspect:      'feed_portrait',
       productName: slideMode === 'bag_hero' ? productName : undefined,
-      signal:      AbortSignal.timeout(budget.hopMs()),
+      timeoutMs:   budget.hopMs(),
     })
     bgUrl = bg.url
 

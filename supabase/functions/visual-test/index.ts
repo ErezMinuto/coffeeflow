@@ -23,6 +23,10 @@ import { AD_PROMPT_VERSION, referenceCandidates } from '../_shared/art_director.
 import { checkPrompt as bagLabelCheckPrompt, parseCheck as parseBagLabelCheck } from '../generate-campaign/scene_image.ts'
 import { distinctiveTokens, pickProductByName, type ProductRow } from '../_shared/product_name_match.ts'
 import { classifyByName } from '../seo-agent/services/brandGuard.ts'
+import {
+  modelTimeoutMs, renderDeadline, renderWithFallback, sceneModels, shrinkDeadline, svgResolutionWarning, useNanoBanana3From,
+  withRequestDeadline, type DeadlineRef, type RenderDeadline,
+} from './scene_model.ts'
 // pickFallbackBagUrl intentionally NOT imported — caller must specify
 // which bag to use via reference_image_url / product_id / product_name.
 // Random pool selection was removed 2026-05-16 so the rendered bag
@@ -192,6 +196,7 @@ async function geminiJson(parts: any[]): Promise<any> {
         contents: [{ parts }],
         generationConfig: { responseMimeType: 'application/json', temperature: 0 },
       }),
+      signal: AbortSignal.timeout(modelTimeoutMs()),
     },
   )
   if (!res.ok) throw new Error(`Gemini ${CAPTION_MODEL} ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`)
@@ -343,6 +348,13 @@ interface VisualTestRequest {
   // 1-2 library references with their roles, written by the art director in
   // seo-worker-visual. One render, no retry: the worker owns the loop.
   art_direction?: { prompt: string; references: Array<{ key: string; role: string }> }
+  // Bag scenes + art-directed only: ask Nano Banana 3 for SVG layering (live
+  // text layers + a flattened PNG). Default off. Both files are stored; the
+  // PNG stays the published image.
+  svg_layering?: boolean
+  // What is left of the caller's time budget, in ms (seo-worker-visual sends
+  // budget.hopMs()). Every model call is capped by it, never above 148 s.
+  budget_ms?: number
 }
 
 
@@ -396,6 +408,8 @@ async function callGeminiImage(useParts: any[], ratio: string): Promise<{ b64: s
           imageConfig: { aspectRatio: ratio },
         },
       }),
+      // Capped by what is left of the request's budget (scene_model.ts).
+      signal: AbortSignal.timeout(modelTimeoutMs()),
     },
   )
   if (!genRes.ok) {
@@ -444,26 +458,55 @@ async function randomLibraryPhotos(
 // that photo for the wordmark, product name and label art, and a render that
 // fails is thrown away. No passing render → the caller publishes the real
 // photo, as before.
-const BAG_SCENE_MODEL = 'gemini-3-pro-image'
 const BAG_CHECK_MODEL = 'gemini-3.5-flash'
 const BAG_SCENE_ATTEMPTS = 3
-// seo-worker-visual runs inside a cron budget; stop starting new attempts
-// after this and leave time for the real-photo fallback.
-const BAG_SCENE_BUDGET_MS = 110_000
+// Kept back from the request budget for the real-photo fallback (storage
+// list, fetch, upload) when no render passes.
+const REAL_PHOTO_RESERVE_MS = 10_000
+// Do not start another attempt with less than this left: a render plus the
+// label check does not fit.
+const BAG_ATTEMPT_MIN_MS = 30_000
+const BAG_CHECK_MAX_MS = 45_000
+
+// ops_profile.visual_image_model, read at most once a minute per isolate.
+let modelSwitchCache: { at: number; useNb3: boolean } | null = null
+async function sceneModelList(supabase: ReturnType<typeof createClient>): Promise<string[]> {
+  if (!modelSwitchCache || Date.now() - modelSwitchCache.at > 60_000) {
+    let useNb3 = true
+    try {
+      const { data, error } = await supabase.from('ops_profile').select('value').eq('key', 'visual_image_model').maybeSingle()
+      if (error) console.warn(`[visual-test] ops_profile.visual_image_model unreadable, using Nano Banana 3: ${error.message}`)
+      useNb3 = useNanoBanana3From((data as { value?: unknown } | null)?.value)
+    } catch (e) {
+      console.warn(`[visual-test] ops_profile.visual_image_model unreadable, using Nano Banana 3: ${e instanceof Error ? e.message : String(e)}`)
+    }
+    modelSwitchCache = { at: Date.now(), useNb3 }
+  }
+  return sceneModels(modelSwitchCache.useNb3)
+}
 
 async function geminiParts(model: string, parts: any[], generationConfig: Record<string, unknown>, timeoutMs: number): Promise<any[]> {
   const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_KEY ?? '' },
     body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig }),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: AbortSignal.timeout(Math.max(1, timeoutMs)),
   })
   if (!res.ok) throw new Error(`${model} ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`)
   return (await res.json())?.candidates?.[0]?.content?.parts ?? []
 }
 
+interface GeneratedImage { b64: string; mime: string; svg?: { b64: string; mime: string } | null }
+
+interface SceneContext {
+  models: string[]          // Nano Banana 3 then Nano Banana Pro, or Pro alone (switch off)
+  svgLayering: boolean
+  deadline: RenderDeadline
+}
+
 interface BagSceneResult {
-  image: { b64: string; mime: string } | null
+  image: GeneratedImage | null
+  model: string | null      // the model that rendered `image`
   reference: string | null
   prompt: string
   attempts: number
@@ -471,14 +514,14 @@ interface BagSceneResult {
 }
 
 async function renderBagScene(
-  supabase: ReturnType<typeof createClient>, shot: ShotDef, slots: ShotSlots, ratio: string,
+  supabase: ReturnType<typeof createClient>, shot: ShotDef, slots: ShotSlots, ratio: string, ctx: SceneContext,
 ): Promise<BagSceneResult> {
   // Several bags (owner, 2026-11-18): every one needs its studio packshot,
   // each goes in as its own reference and the label check names them all.
   const names = shotProducts(slots)
-  if (names.length > 1) return await renderMultiBagScene(shot, slots, ratio, names)
+  if (names.length > 1) return await renderMultiBagScene(shot, slots, ratio, names, ctx)
   const prompt = bagScenePrompt(shot, slots, ratio)
-  const out: BagSceneResult = { image: null, reference: null, prompt, attempts: 0, issues: [] }
+  const out: BagSceneResult = { image: null, model: null, reference: null, prompt, attempts: 0, issues: [] }
   // The studio packshot shows the label flat and sharp, the best reference
   // for label fidelity; the product's counter photo when there is none.
   const pack = packshotFor(slots.product_name)
@@ -497,33 +540,12 @@ async function renderBagScene(
   const name = (slots.product_name ?? '').trim()
   const kind = packKindFor(name)
   const refParts = [{ text: `Reference image 1: the real Minuto "${name}" coffee ${kind}. Reproduce THIS EXACT ${kind}.` }, refPart]
-
-  const started = Date.now()
-  while (out.attempts < BAG_SCENE_ATTEMPTS && Date.now() - started < BAG_SCENE_BUDGET_MS) {
-    out.attempts++
-    try {
-      const parts = await geminiParts(BAG_SCENE_MODEL, [...refParts, { text: prompt }],
-        { responseModalities: ['IMAGE', 'TEXT'], imageConfig: { aspectRatio: ratio } }, 90_000)
-      const img = parts.map(p => p.inlineData || p.inline_data).find(d => d?.data && String(d.mimeType || d.mime_type).startsWith('image/'))
-      if (!img) { out.issues.push(`attempt ${out.attempts}: no image returned`); continue }
-      const mime = String(img.mimeType || img.mime_type)
-      if (!matchesRatio(readImageSize(decodeBase64(img.data)), ratio)) { out.issues.push(`attempt ${out.attempts}: wrong aspect ratio`); continue }
-      const verdict = parseBagLabelCheck((await geminiParts(BAG_CHECK_MODEL,
-        [...refParts, { text: 'Generated image to check:' }, { inline_data: { mime_type: mime, data: img.data } }, { text: packLabelCheckPrompt([name]) ?? bagLabelCheckPrompt([name]) }],
-        { responseMimeType: 'application/json', temperature: 0 }, 45_000)).map(p => p.text || '').join(''))
-      if (!verdict.pass) { out.issues.push(`attempt ${out.attempts}: ${verdict.issues.join('; ') || 'failed the label check'}`); continue }
-      out.image = { b64: img.data, mime }
-      return out
-    } catch (e) {
-      out.issues.push(`attempt ${out.attempts}: ${e instanceof Error ? e.message : String(e)}`)
-    }
-  }
-  return out
+  return await bagSceneAttempts(out, refParts, [name], ratio, ctx)
 }
 
-async function renderMultiBagScene(shot: ShotDef, slots: ShotSlots, ratio: string, names: string[]): Promise<BagSceneResult> {
+async function renderMultiBagScene(shot: ShotDef, slots: ShotSlots, ratio: string, names: string[], ctx: SceneContext): Promise<BagSceneResult> {
   const prompt = bagScenePrompt(shot, slots, ratio)
-  const out: BagSceneResult = { image: null, reference: null, prompt, attempts: 0, issues: [] }
+  const out: BagSceneResult = { image: null, model: null, reference: null, prompt, attempts: 0, issues: [] }
   const refParts: any[] = []
   const refs: string[] = []
   for (const [i, name] of names.entries()) {
@@ -537,21 +559,33 @@ async function renderMultiBagScene(shot: ShotDef, slots: ShotSlots, ratio: strin
     refs.push(url)
   }
   out.reference = refs[0]
-  const started = Date.now()
-  while (out.attempts < BAG_SCENE_ATTEMPTS && Date.now() - started < BAG_SCENE_BUDGET_MS) {
+  return await bagSceneAttempts(out, refParts, names, ratio, ctx)
+}
+
+// Up to BAG_SCENE_ATTEMPTS renders, each one Nano Banana 3 call with one Nano
+// Banana Pro fallback, each checked against the reference for the label. A
+// render that fails is thrown away. All of it inside the request budget, with
+// time kept back for the real-photo fallback.
+async function bagSceneAttempts(out: BagSceneResult, refParts: any[], names: string[], ratio: string, ctx: SceneContext): Promise<BagSceneResult> {
+  const deadline = shrinkDeadline(ctx.deadline, REAL_PHOTO_RESERVE_MS)
+  while (out.attempts < BAG_SCENE_ATTEMPTS && deadline.remainingMs() >= BAG_ATTEMPT_MIN_MS) {
     out.attempts++
     try {
-      const parts = await geminiParts(BAG_SCENE_MODEL, [...refParts, { text: prompt }],
-        { responseModalities: ['IMAGE', 'TEXT'], imageConfig: { aspectRatio: ratio } }, 90_000)
-      const img = parts.map(p => p.inlineData || p.inline_data).find(d => d?.data && String(d.mimeType || d.mime_type).startsWith('image/'))
-      if (!img) { out.issues.push(`attempt ${out.attempts}: no image returned`); continue }
-      const mime = String(img.mimeType || img.mime_type)
-      if (!matchesRatio(readImageSize(decodeBase64(img.data)), ratio)) { out.issues.push(`attempt ${out.attempts}: wrong aspect ratio`); continue }
+      const r = await renderWithFallback(
+        (model, cfg, ms) => geminiParts(model, [...refParts, { text: out.prompt }], cfg, ms),
+        ctx.models, ratio, ctx.svgLayering, deadline)
+      if (r.errors.length) out.issues.push(`attempt ${out.attempts}: ${r.errors.join('; ')}`)
+      if (!r.image?.raster) continue
+      const img = r.image.raster
+      if (!matchesRatio(readImageSize(decodeBase64(img.b64)), ratio)) { out.issues.push(`attempt ${out.attempts}: wrong aspect ratio (${r.model})`); continue }
+      const checkMs = Math.min(BAG_CHECK_MAX_MS, deadline.callMs())
+      if (checkMs < 5_000) { out.issues.push(`attempt ${out.attempts}: no time left for the label check`); break }
       const verdict = parseBagLabelCheck((await geminiParts(BAG_CHECK_MODEL,
-        [...refParts, { text: 'Generated image to check:' }, { inline_data: { mime_type: mime, data: img.data } }, { text: packLabelCheckPrompt(names) ?? bagLabelCheckPrompt(names) }],
-        { responseMimeType: 'application/json', temperature: 0 }, 45_000)).map(p => p.text || '').join(''))
-      if (!verdict.pass) { out.issues.push(`attempt ${out.attempts}: ${verdict.issues.join('; ') || 'failed the label check'}`); continue }
-      out.image = { b64: img.data, mime }
+        [...refParts, { text: 'Generated image to check:' }, { inline_data: { mime_type: img.mime, data: img.b64 } }, { text: packLabelCheckPrompt(names) ?? bagLabelCheckPrompt(names) }],
+        { responseMimeType: 'application/json', temperature: 0 }, checkMs)).map(p => p.text || '').join(''))
+      if (!verdict.pass) { out.issues.push(`attempt ${out.attempts}: ${verdict.issues.join('; ') || 'failed the label check'} (${r.model})`); continue }
+      out.image = { b64: img.b64, mime: img.mime, svg: r.image.svg }
+      out.model = r.model
       return out
     } catch (e) {
       out.issues.push(`attempt ${out.attempts}: ${e instanceof Error ? e.message : String(e)}`)
@@ -560,12 +594,21 @@ async function renderMultiBagScene(shot: ShotDef, slots: ShotSlots, ratio: strin
   return out
 }
 
+// Stores the SVG layers next to the published PNG (svg_layering only).
+async function uploadSvg(supabase: ReturnType<typeof createClient>, rasterPath: string, svg: { b64: string; mime: string } | null | undefined): Promise<string | null> {
+  if (!svg) return null
+  const path = rasterPath.replace(/\.[a-z]+$/i, '') + '.svg'
+  const { error } = await supabase.storage.from('marketing').upload(path, decodeBase64(svg.b64), { contentType: 'image/svg+xml', upsert: true })
+  if (error) { console.warn(`[visual-test] svg upload failed (PNG kept): ${error.message}`); return null }
+  return supabase.storage.from('marketing').getPublicUrl(path).data.publicUrl
+}
+
 // ── ART-DIRECTED RENDER ─────────────────────────────────────────────────────
 // One Nano Banana Pro render of the art director's prompt, with each library
 // reference introduced by its role ("use it only for the exact design of the
 // espresso machine"). References are keys into the photo index only, never
 // URLs from the request, and only non-bag photos the index allows.
-async function renderArtDirected(body: VisualTestRequest, cors: Record<string, string>): Promise<Response> {
+async function renderArtDirected(body: VisualTestRequest, cors: Record<string, string>, deadline: RenderDeadline): Promise<Response> {
   const ad = body.art_direction!
   const prompt = String(ad?.prompt ?? '').trim()
   const refs = Array.isArray(ad?.references) ? ad.references.slice(0, 2) : []
@@ -586,17 +629,25 @@ async function renderArtDirected(body: VisualTestRequest, cors: Record<string, s
   }
   parts.push({ text: prompt })
   const started = Date.now()
-  const out = await geminiParts(BAG_SCENE_MODEL, parts, { responseModalities: ['IMAGE', 'TEXT'], imageConfig: { aspectRatio: ratio } }, 110_000)
-  const img = out.map(p => p.inlineData || p.inline_data).find(d => d?.data && String(d.mimeType || d.mime_type).startsWith('image/'))
-  if (!img) return jsonResponse({ success: false, error: 'the image model returned no image', prompt_version: AD_PROMPT_VERSION }, 502, cors)
-  const mime = String(img.mimeType || img.mime_type)
-  const bytes = decodeBase64(img.data)
-  const dims = readImageSize(bytes)
   const supabase = createClient(SUPABASE_URL, SERVICE_ROLE) as unknown as ReturnType<typeof createClient>
+  const svgLayering = body.svg_layering === true
+  const r = await renderWithFallback((model, cfg, ms) => geminiParts(model, parts, cfg, ms),
+    await sceneModelList(supabase), ratio, svgLayering, deadline)
+  if (!r.image?.raster) {
+    return jsonResponse({ success: false, error: `the image model returned no image: ${r.errors.join('; ')}`, model_errors: r.errors, prompt_version: AD_PROMPT_VERSION }, 502, cors)
+  }
+  const img = r.image.raster
+  const mime = img.mime
+  const bytes = decodeBase64(img.b64)
+  const dims = readImageSize(bytes)
   const filename = `ig-test/ad_${aspect}_${crypto.randomUUID()}.${mime.includes('png') ? 'png' : 'jpg'}`
   const { error: upErr } = await supabase.storage.from('marketing').upload(filename, bytes, { contentType: mime, upsert: true })
   if (upErr) throw new Error(`storage upload: ${upErr.message}`)
   const { data: pub } = supabase.storage.from('marketing').getPublicUrl(filename)
+  const svgUrl = svgLayering ? await uploadSvg(supabase, filename, r.image.svg) : null
+  const sizeWarning = svgResolutionWarning(svgLayering, r.model, dims)
+  if (sizeWarning) console.warn(`[visual-test] ${sizeWarning}`)
+  const modelLine = `${r.model}${r.errors.length ? ` (fallback after: ${r.errors.join('; ')})` : ''}`
   return jsonResponse({
     success: true,
     prompt_version: AD_PROMPT_VERSION,
@@ -605,14 +656,20 @@ async function renderArtDirected(body: VisualTestRequest, cors: Record<string, s
     width: dims?.w ?? null, height: dims?.h ?? null,
     aspect_ok: matchesRatio(dims, ratio),
     render_ms: Date.now() - started,
-    model: BAG_SCENE_MODEL,
+    model: r.model,
+    model_errors: r.errors,
+    svg_layering: svgLayering,
+    svg_url: svgUrl,
+    warnings: sizeWarning ? [sizeWarning] : [],
     references: refs.map(r => r.key),
-    prompt_doc: [`IMAGE: ${pub.publicUrl}`, `PROMPT VERSION: ${AD_PROMPT_VERSION}`, `MODEL: ${BAG_SCENE_MODEL}`,
+    prompt_doc: [`IMAGE: ${pub.publicUrl}`, `PROMPT VERSION: ${AD_PROMPT_VERSION}`, `MODEL: ${modelLine}`,
+      ...(svgLayering ? [`SVG LAYERS: ${svgUrl ?? 'none returned, flattened PNG stored'}`] : []),
+      ...(sizeWarning ? [`WARNING: ${sizeWarning}`] : []),
       ...refs.map((r, i) => `REFERENCE ${i + 1}: ${r.key} (${r.role})`), '', '── PROMPT ──', prompt].join('\n'),
   }, 200, cors)
 }
 
-async function renderShot(body: VisualTestRequest, cors: Record<string, string>): Promise<Response> {
+async function renderShot(body: VisualTestRequest, cors: Record<string, string>, deadline: RenderDeadline): Promise<Response> {
   const shot  = SHOTS[body.shot_type as ShotType]
   const slots: ShotSlots = { ...(body.shot_slots ?? {}) }
   slots.product_name = slots.product_name ?? body.product_name
@@ -625,7 +682,7 @@ async function renderShot(body: VisualTestRequest, cors: Record<string, string>)
   const supabase = createClient(SUPABASE_URL, SERVICE_ROLE) as unknown as ReturnType<typeof createClient>
   const libUrl = (path: string) => `${SUPABASE_URL}/storage/v1/object/public/marketing/upload_images/${path}`
 
-  let gen: { b64: string; mime: string } | null = null
+  let gen: GeneratedImage | null = null
   let sentPrompt = ''
   let sourcePhoto: string | null = null
   let referencePhoto: string | null = null
@@ -633,7 +690,8 @@ async function renderShot(body: VisualTestRequest, cors: Record<string, string>)
 
   let bagScene: BagSceneResult | null = null
   if (shot.needs_product) {
-    bagScene = await renderBagScene(supabase, shot, slots, ratio)
+    bagScene = await renderBagScene(supabase, shot, slots, ratio,
+      { models: await sceneModelList(supabase), svgLayering: body.svg_layering === true, deadline })
     if (bagScene.image) {
       gen = bagScene.image
       referencePhoto = bagScene.reference
@@ -720,12 +778,18 @@ async function renderShot(body: VisualTestRequest, cors: Record<string, string>)
   const { error: upErr } = await supabase.storage.from('marketing').upload(filename, bytes, { contentType: gen.mime, upsert: true })
   if (upErr) throw new Error(`storage upload: ${upErr.message}`)
   const { data: pub } = supabase.storage.from('marketing').getPublicUrl(filename)
+  const svgLayering = !!bagScene?.image && body.svg_layering === true
+  const svgUrl = svgLayering ? await uploadSvg(supabase, filename, gen.svg) : null
+  const sizeWarning = svgResolutionWarning(svgLayering, bagScene?.model ?? null, dims)
+  if (sizeWarning) console.warn(`[visual-test] ${sizeWarning}`)
   const promptDoc = [
     `IMAGE: ${pub.publicUrl}`,
     `PROMPT VERSION: ${SHOT_PROMPT_VERSION}`,
     `SHOT: ${shot.id} ${JSON.stringify(slots)}`,
-    `MODEL: ${sourcePhoto ? `none: real photo ${sourcePhoto}` : bagScene?.image ? `${BAG_SCENE_MODEL} bag scene with reference ${referencePhoto}, label-checked by ${BAG_CHECK_MODEL} (attempt ${bagScene.attempts})` : `gemini-3.1-flash-image-preview generation${referencePhoto ? ` with reference ${referencePhoto}` : ''}`}`,
+    `MODEL: ${sourcePhoto ? `none: real photo ${sourcePhoto}` : bagScene?.image ? `${bagScene.model} bag scene with reference ${referencePhoto}, label-checked by ${BAG_CHECK_MODEL} (attempt ${bagScene.attempts})` : `gemini-3.1-flash-image-preview generation${referencePhoto ? ` with reference ${referencePhoto}` : ''}`}`,
     ...(bagScene && bagScene.issues.length ? [`BAG SCENE REJECTED: ${bagScene.issues.join(' | ')}`] : []),
+    ...(svgLayering ? [`SVG LAYERS: ${svgUrl ?? 'none returned, flattened PNG stored'}`] : []),
+    ...(sizeWarning ? [`WARNING: ${sizeWarning}`] : []),
     ``, `── PROMPT SENT TO THE IMAGE MODEL ──`, sentPrompt,
   ].join('\n')
   return jsonResponse({
@@ -743,14 +807,24 @@ async function renderShot(body: VisualTestRequest, cors: Record<string, string>)
     real_photo_checks: checks,
     reference_photo: referencePhoto,
     used_reference: shot.needs_product,
-    bag_scene: bagScene ? { model: BAG_SCENE_MODEL, passed: !!bagScene.image, attempts: bagScene.attempts, issues: bagScene.issues } : null,
+    svg_url: svgUrl,
+    warnings: sizeWarning ? [sizeWarning] : [],
+    bag_scene: bagScene ? { model: bagScene.model, passed: !!bagScene.image, attempts: bagScene.attempts, issues: bagScene.issues } : null,
     scene_brief: sourcePhoto ? shotEditBrief(shot, slots) : sentPrompt,
   }, 200, cors)
 }
 
 const SHOT_PROMPT_VERSION = 'shot-library-v2'   // v2 (2026-11-07): bag scenes + recreated bar/roastery
 
-serve(async (req) => {
+// Every model call in this request is capped by the request's deadline: 148 s
+// from arrival until budget_ms is read, then the caller's budget_ms.
+serve((req) => {
+  const requestStart = Date.now()
+  const ref: DeadlineRef = { current: renderDeadline(undefined, Date.now, requestStart) }
+  return withRequestDeadline(ref, () => handleRequest(req, requestStart, ref))
+})
+
+async function handleRequest(req: Request, requestStart: number, ref: DeadlineRef): Promise<Response> {
   const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
@@ -761,10 +835,14 @@ serve(async (req) => {
 
   try {
     const body = await req.json() as VisualTestRequest
-    if (body.art_direction !== undefined) return await renderArtDirected(body, corsHeaders)
+    // Started at the request's arrival: every model call fits what is left of
+    // the caller's budget and the 150 s idle timeout.
+    const deadline = renderDeadline(body.budget_ms, Date.now, requestStart)
+    ref.current = deadline
+    if (body.art_direction !== undefined) return await renderArtDirected(body, corsHeaders, deadline)
     if (body.shot_type !== undefined) {
       if (!isShotType(body.shot_type)) throw new Error(`unknown shot_type "${body.shot_type}"`)
-      return await renderShot(body, corsHeaders)
+      return await renderShot(body, corsHeaders, deadline)
     }
     const originalBrief = body.scene_brief ?? (body.preset ? SCENE_PRESETS[body.preset] : null)
     if (!originalBrief) {
@@ -1377,7 +1455,7 @@ text is inspiration; these are mandatory.`
     console.error('[visual-test] error:', err?.message)
     return jsonResponse({ error: err?.message ?? String(err) }, 500, corsHeaders)
   }
-})
+}
 
 // Which prompt architecture built this image. Every render result carries it so
 // approval rates can be compared per version (scripts/image-approval-report.sh).
