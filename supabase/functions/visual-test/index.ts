@@ -24,7 +24,7 @@ import { checkPrompt as bagLabelCheckPrompt, parseCheck as parseBagLabelCheck } 
 import { distinctiveTokens, pickProductByName, type ProductRow } from '../_shared/product_name_match.ts'
 import { classifyByName } from '../seo-agent/services/brandGuard.ts'
 import {
-  modelTimeoutMs, renderDeadline, renderWithFallback, sceneModels, shrinkDeadline, useNanoBanana3From,
+  modelTimeoutMs, renderDeadline, renderWithFallback, sceneModels, shrinkDeadline, svgResolutionWarning, useNanoBanana3From,
   withRequestDeadline, type DeadlineRef, type RenderDeadline,
 } from './scene_model.ts'
 // pickFallbackBagUrl intentionally NOT imported — caller must specify
@@ -645,6 +645,8 @@ async function renderArtDirected(body: VisualTestRequest, cors: Record<string, s
   if (upErr) throw new Error(`storage upload: ${upErr.message}`)
   const { data: pub } = supabase.storage.from('marketing').getPublicUrl(filename)
   const svgUrl = svgLayering ? await uploadSvg(supabase, filename, r.image.svg) : null
+  const sizeWarning = svgResolutionWarning(svgLayering, r.model, dims)
+  if (sizeWarning) console.warn(`[visual-test] ${sizeWarning}`)
   const modelLine = `${r.model}${r.errors.length ? ` (fallback after: ${r.errors.join('; ')})` : ''}`
   return jsonResponse({
     success: true,
@@ -658,9 +660,11 @@ async function renderArtDirected(body: VisualTestRequest, cors: Record<string, s
     model_errors: r.errors,
     svg_layering: svgLayering,
     svg_url: svgUrl,
+    warnings: sizeWarning ? [sizeWarning] : [],
     references: refs.map(r => r.key),
     prompt_doc: [`IMAGE: ${pub.publicUrl}`, `PROMPT VERSION: ${AD_PROMPT_VERSION}`, `MODEL: ${modelLine}`,
       ...(svgLayering ? [`SVG LAYERS: ${svgUrl ?? 'none returned, flattened PNG stored'}`] : []),
+      ...(sizeWarning ? [`WARNING: ${sizeWarning}`] : []),
       ...refs.map((r, i) => `REFERENCE ${i + 1}: ${r.key} (${r.role})`), '', '── PROMPT ──', prompt].join('\n'),
   }, 200, cors)
 }
@@ -776,6 +780,8 @@ async function renderShot(body: VisualTestRequest, cors: Record<string, string>,
   const { data: pub } = supabase.storage.from('marketing').getPublicUrl(filename)
   const svgLayering = !!bagScene?.image && body.svg_layering === true
   const svgUrl = svgLayering ? await uploadSvg(supabase, filename, gen.svg) : null
+  const sizeWarning = svgResolutionWarning(svgLayering, bagScene?.model ?? null, dims)
+  if (sizeWarning) console.warn(`[visual-test] ${sizeWarning}`)
   const promptDoc = [
     `IMAGE: ${pub.publicUrl}`,
     `PROMPT VERSION: ${SHOT_PROMPT_VERSION}`,
@@ -783,6 +789,7 @@ async function renderShot(body: VisualTestRequest, cors: Record<string, string>,
     `MODEL: ${sourcePhoto ? `none: real photo ${sourcePhoto}` : bagScene?.image ? `${bagScene.model} bag scene with reference ${referencePhoto}, label-checked by ${BAG_CHECK_MODEL} (attempt ${bagScene.attempts})` : `gemini-3.1-flash-image-preview generation${referencePhoto ? ` with reference ${referencePhoto}` : ''}`}`,
     ...(bagScene && bagScene.issues.length ? [`BAG SCENE REJECTED: ${bagScene.issues.join(' | ')}`] : []),
     ...(svgLayering ? [`SVG LAYERS: ${svgUrl ?? 'none returned, flattened PNG stored'}`] : []),
+    ...(sizeWarning ? [`WARNING: ${sizeWarning}`] : []),
     ``, `── PROMPT SENT TO THE IMAGE MODEL ──`, sentPrompt,
   ].join('\n')
   return jsonResponse({
@@ -801,6 +808,7 @@ async function renderShot(body: VisualTestRequest, cors: Record<string, string>,
     reference_photo: referencePhoto,
     used_reference: shot.needs_product,
     svg_url: svgUrl,
+    warnings: sizeWarning ? [sizeWarning] : [],
     bag_scene: bagScene ? { model: bagScene.model, passed: !!bagScene.image, attempts: bagScene.attempts, issues: bagScene.issues } : null,
     scene_brief: sourcePhoto ? shotEditBrief(shot, slots) : sentPrompt,
   }, 200, cors)

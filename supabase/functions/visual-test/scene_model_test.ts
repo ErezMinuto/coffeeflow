@@ -99,3 +99,13 @@ Deno.test('request deadline: helpers read the current request budget, per reques
   const other = { current: renderDeadline(50_000, () => 0) }
   await withRequestDeadline(other, async () => assertEquals(modelTimeoutMs(), 50_000 - RESPONSE_RESERVE_MS))
 })
+
+Deno.test('svg resolution warning: only NB3 + SVG_LAYERING below 2K', async () => {
+  const { svgResolutionWarning } = await import('./scene_model.ts')
+  assert(svgResolutionWarning(true, NANO_BANANA_3, { w: 1024, h: 1024 })?.includes('1024x1024'))
+  assertEquals(svgResolutionWarning(true, NANO_BANANA_3, { w: 2048, h: 2048 }), null)
+  assertEquals(svgResolutionWarning(true, NANO_BANANA_3, { w: 1536, h: 2752 }), null)
+  assertEquals(svgResolutionWarning(false, NANO_BANANA_3, { w: 1024, h: 1024 }), null)
+  assertEquals(svgResolutionWarning(true, NANO_BANANA_PRO, { w: 1024, h: 1024 }), null)   // fallback: no SVG asked
+  assertEquals(svgResolutionWarning(true, NANO_BANANA_3, null), null)
+})

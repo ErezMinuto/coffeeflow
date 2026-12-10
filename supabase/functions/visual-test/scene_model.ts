@@ -23,7 +23,7 @@ export const RESPONSE_RESERVE_MS = 6_000
 export const FALLBACK_MIN_MS = 20_000
 // When the fallback is possible, the primary call leaves it this much time,
 // unless that would cut the primary below PRIMARY_MIN_MS. NB3 at 2K answers
-// in ~14 s (SVG layering ~29 s), so 60 s is generous.
+// in ~14-16 s; SVG layering took 29-56 s in tests, so 60 s still fits.
 export const FALLBACK_RESERVE_MS = 45_000
 export const PRIMARY_MIN_MS = 60_000
 
@@ -139,4 +139,17 @@ export function withRequestDeadline<T>(ref: DeadlineRef, fn: () => Promise<T>): 
 export function modelTimeoutMs(): number {
   const ref = requestDeadline.getStore()
   return Math.max(1, ref ? ref.current.callMs() : MODEL_CALL_MAX_MS)
+}
+
+// A 2K render's long side is at least 2048 px for every aspect ratio. With
+// SVG_LAYERING, Nano Banana 3 came back at 1024x1024 despite imageSize 2K
+// (live test 2026-12-10, 56 s), so say so wherever the result is reported.
+export const MIN_2K_LONG_SIDE = 2048
+
+export function svgResolutionWarning(
+  svgLayering: boolean, model: string | null, dims: { w: number; h: number } | null,
+): string | null {
+  if (!svgLayering || model !== NANO_BANANA_3 || !dims) return null
+  if (Math.max(dims.w, dims.h) >= MIN_2K_LONG_SIDE) return null
+  return `SVG_LAYERING render is ${dims.w}x${dims.h}, below the requested ${DEFAULT_IMAGE_SIZE} (Nano Banana 3 does not apply imageSize with SVG_LAYERING)`
 }
