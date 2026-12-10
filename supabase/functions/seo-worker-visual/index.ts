@@ -810,11 +810,13 @@ async function handleShot(
     const attemptStart = Date.now()
     let res: Response
     try {
+      // budget_ms: visual-test caps each model call by what is left of it.
+      const hopMs = budget.hopMs()
       res = await fetch(`${SUPABASE_URL}/functions/v1/visual-test`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ANON_KEY}`, apikey: ANON_KEY },
-        body: JSON.stringify({ shot_type: shot.id, shot_slots: slots, aspect, exclude_photos: recent }),
-        signal: AbortSignal.timeout(budget.hopMs()),
+        body: JSON.stringify({ shot_type: shot.id, shot_slots: slots, aspect, exclude_photos: recent, budget_ms: hopMs }),
+        signal: AbortSignal.timeout(hopMs),
       })
     } catch (e: any) {
       qaAttempts.push({ attempt: a, render_error: `visual-test: ${e?.message ?? e}` })
@@ -981,7 +983,8 @@ async function handleArtDirected(
       const res = await fetch(`${SUPABASE_URL}/functions/v1/visual-test`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ANON_KEY}`, apikey: ANON_KEY },
-        body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs),
+        // budget_ms: visual-test caps each model call by what is left of it.
+        body: JSON.stringify({ ...body, budget_ms: timeoutMs }), signal: AbortSignal.timeout(timeoutMs),
       })
       return { ok: res.ok, status: res.status, json: await res.json().catch(() => ({})) as Record<string, unknown> }
     },
