@@ -35,6 +35,7 @@ export default function Roasting() {
   const [greenWeight,      setGreenWeight]       = useState('15');
   const [selectedOperator, setSelectedOperator]  = useState('');
   const [colorReading,     setColorReading]      = useState('');
+  const [notes,            setNotes]             = useState('');
   const [editingRoast,     setEditingRoast]      = useState(null);
   const [view,             setView]              = useState('log'); // 'log' | 'list'
 
@@ -208,6 +209,7 @@ export default function Roasting() {
         green_weight: weight, roasted_weight: roastedWeight,
         operator: selectedOperator, date: new Date().toISOString(), batch_number: batchNum,
         color_reading: colorReading ? parseFloat(colorReading) : null,
+        notes: notes.trim() || null,
       });
       await originsDb.update(origin.id, {
         stock: origin.stock - weight,
@@ -215,7 +217,7 @@ export default function Roasting() {
       });
       await roastsDb.refresh();
       await originsDb.refresh();
-      setGreenWeight('15'); setSelectedOrigin(''); setSelectedOperator('');
+      setGreenWeight('15'); setSelectedOrigin(''); setSelectedOperator(''); setNotes('');
       showToast(`קלייה נרשמה! ${batchNum} | ${weight} ק"ג → ${roastedWeight} ק"ג קלוי`);
       await notifyTeamIfWaiting({ waitingCustomers: data.waitingCustomers, roastLabel: `${origin.name} (${roastedWeight} ק"ג)`, showToast });
     } catch (err) {
@@ -264,6 +266,7 @@ export default function Roasting() {
           operator: selectedOperator, date: new Date().toISOString(),
           batch_number: batchNum, user_id: data.origins[0]?.user_id,
           color_reading: colorReading ? parseFloat(colorReading) : null,
+          notes: notes.trim() || null,
         })
         .select().single();
       if (roastErr) throw roastErr;
@@ -285,7 +288,7 @@ export default function Roasting() {
       await roastProfilesDb.refresh();
       await roastComponentsDb.refresh();
 
-      setGreenWeight('15'); setSelectedProfileId(''); setSelectedOperator('');
+      setGreenWeight('15'); setSelectedProfileId(''); setSelectedOperator(''); setNotes('');
       showToast(`קלייה נרשמה! ${batchNum} | ${weight} ק"ג ירוק → ${roastedWeight} ק"ג קלוי`);
       await notifyTeamIfWaiting({ waitingCustomers: data.waitingCustomers, roastLabel: `${profile.name} (${roastedWeight} ק"ג)`, showToast });
     } catch (err) {
@@ -307,6 +310,7 @@ export default function Roasting() {
       originId:         roast.origin_id,
       greenWeight:      roast.green_weight,
       operator:         roast.operator,
+      notes:            roast.notes || '',
       oldGreenWeight:   roast.green_weight,
       oldRoastedWeight: roast.roasted_weight,
       isProfile:        !!roast.roast_profile_id,
@@ -364,7 +368,7 @@ export default function Roasting() {
 
         // Phase B: apply
         const newRoastedWeight = calcProfileRoastedWeight(editingRoast.profileId, newWeight);
-        await roastsDb.update(editingRoast.id, { green_weight: newWeight, roasted_weight: newRoastedWeight, operator: editingRoast.operator, updated_at: new Date().toISOString() });
+        await roastsDb.update(editingRoast.id, { green_weight: newWeight, roasted_weight: newRoastedWeight, operator: editingRoast.operator, notes: (editingRoast.notes || '').trim() || null, updated_at: new Date().toISOString() });
         for (const ing of ings) {
           const origin    = getOriginById(ing.origin_id);
           const greenUsed = parseFloat((newWeight * ing.percentage / 100).toFixed(4));
@@ -384,7 +388,7 @@ export default function Roasting() {
         const oldWeight        = parseFloat(editingRoast.oldGreenWeight);
         const oldRoastedWeight = parseFloat(editingRoast.oldRoastedWeight);
 
-        await roastsDb.update(editingRoast.id, { green_weight: newWeight, roasted_weight: newRoastedWeight, operator: editingRoast.operator, updated_at: new Date().toISOString() });
+        await roastsDb.update(editingRoast.id, { green_weight: newWeight, roasted_weight: newRoastedWeight, operator: editingRoast.operator, notes: (editingRoast.notes || '').trim() || null, updated_at: new Date().toISOString() });
         await originsDb.update(origin.id, {
           stock: origin.stock - (newWeight - oldWeight),
           roasted_stock: (origin.roasted_stock || 0) + (newRoastedWeight - oldRoastedWeight)
@@ -500,11 +504,13 @@ export default function Roasting() {
         if (r.roast_profile_id) {
           const profile = getProfileById(r.roast_profile_id);
           return profile?.name?.toLowerCase().includes(searchTerm.toLowerCase())
-            || r.operator?.toLowerCase().includes(searchTerm.toLowerCase());
+            || r.operator?.toLowerCase().includes(searchTerm.toLowerCase())
+            || r.notes?.toLowerCase().includes(searchTerm.toLowerCase());
         }
         const origin = getOriginById(r.origin_id);
         return origin?.name?.toLowerCase().includes(searchTerm.toLowerCase())
-          || r.operator?.toLowerCase().includes(searchTerm.toLowerCase());
+          || r.operator?.toLowerCase().includes(searchTerm.toLowerCase())
+          || r.notes?.toLowerCase().includes(searchTerm.toLowerCase());
       });
     }
     return filtered.slice().reverse();
@@ -742,6 +748,11 @@ export default function Roasting() {
               <input type="number" step="0.1" placeholder="למשל: 65.4" value={colorReading} onChange={e => setColorReading(e.target.value)} />
             </div>
 
+            <div className="rfield">
+              <label htmlFor="roast-notes">הערות (לא חובה)</label>
+              <textarea id="roast-notes" rows={2} placeholder="למשל: פיצוח מוקדם, הורדתי גז בדקה 7" value={notes} onChange={e => setNotes(e.target.value)} />
+            </div>
+
             <button onClick={recordRoast} disabled={isSaving} className="btn primary btn-large"><Icon d={RI.fire} /> {isSaving ? 'רושם…' : 'רישום קלייה'}</button>
           </div>
         </div>
@@ -844,6 +855,7 @@ export default function Roasting() {
                                 {roast.batch_number || '—'}
                                 {isProfile && comps.length > 0 && <span className="ri-comps"> · {comps.map(c => getOriginById(c.origin_id)?.name || '?').join(' + ')}</span>}
                               </div>
+                              {roast.notes && <div className="ri-note" title={roast.notes}>{roast.notes}</div>}
                             </div>
                           </div>
                         </td>
@@ -910,6 +922,10 @@ export default function Roasting() {
                   <option value="">בחירת מפעיל…</option>
                   {data.operators.map(op => <option key={op.id} value={op.name}>{op.name}</option>)}
                 </select>
+              </div>
+              <div className="rfield">
+                <label htmlFor="edit-roast-notes">הערות</label>
+                <textarea id="edit-roast-notes" rows={3} value={editingRoast.notes} onChange={e => setEditingRoast({ ...editingRoast, notes: e.target.value })} />
               </div>
               <div className="rartisan-readings">
                 <div className="rar-title">

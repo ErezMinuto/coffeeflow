@@ -893,7 +893,8 @@ td.end, th.end { text-align: left; }
 .rfield { margin-bottom: 16px; }
 .rfield.rfield-color { margin-top: 4px; }
 .rfield label { display: block; font-size: 13px; font-weight: 500; color: var(--r-ink-2); margin-bottom: 6px; }
-.roasting-page .rfield input, .roasting-page .rfield select { width: 100%; }
+.roasting-page .rfield input, .roasting-page .rfield select, .roasting-page .rfield textarea { width: 100%; }
+.roasting-page .rfield textarea { resize: vertical; line-height: 1.5; }
 .rrow2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .rstepper { display: flex; }
 .roasting-page .rstepper button { width: 40px; display: grid; place-items: center; background: var(--r-surface-2); border: 1px solid var(--r-border-2); color: var(--r-ink-2); padding: 0; transition: background-color 150ms ease; }
@@ -959,6 +960,7 @@ td.end, th.end { text-align: left; }
 .ritem .ri-ico svg { width: 15px; height: 15px; }
 .ritem .ri-nm { font-weight: 500; display: flex; align-items: center; gap: 6px; }
 .ritem .ri-sub { font-size: 12px; color: var(--r-mut); font-variant-numeric: tabular-nums; }
+.ritem .ri-note { font-size: 12px; color: var(--r-ink-2); margin-top: 2px; max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rwt { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .rwt .r { font-weight: 600; color: var(--r-ink); }
 .rwt svg { width: 14px; height: 14px; color: var(--r-fnt); vertical-align: middle; margin: 0 4px; }
