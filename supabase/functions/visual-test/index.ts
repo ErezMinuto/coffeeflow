@@ -24,8 +24,8 @@ import { checkPrompt as bagLabelCheckPrompt, parseCheck as parseBagLabelCheck } 
 import { distinctiveTokens, pickProductByName, type ProductRow } from '../_shared/product_name_match.ts'
 import { classifyByName } from '../seo-agent/services/brandGuard.ts'
 import {
-  renderDeadline, renderWithFallback, sceneModels, shrinkDeadline, useNanoBanana3From,
-  type RenderDeadline,
+  modelTimeoutMs, renderDeadline, renderWithFallback, sceneModels, shrinkDeadline, useNanoBanana3From,
+  withRequestDeadline, type DeadlineRef, type RenderDeadline,
 } from './scene_model.ts'
 // pickFallbackBagUrl intentionally NOT imported — caller must specify
 // which bag to use via reference_image_url / product_id / product_name.
@@ -196,6 +196,7 @@ async function geminiJson(parts: any[]): Promise<any> {
         contents: [{ parts }],
         generationConfig: { responseMimeType: 'application/json', temperature: 0 },
       }),
+      signal: AbortSignal.timeout(modelTimeoutMs()),
     },
   )
   if (!res.ok) throw new Error(`Gemini ${CAPTION_MODEL} ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`)
@@ -407,6 +408,8 @@ async function callGeminiImage(useParts: any[], ratio: string): Promise<{ b64: s
           imageConfig: { aspectRatio: ratio },
         },
       }),
+      // Capped by what is left of the request's budget (scene_model.ts).
+      signal: AbortSignal.timeout(modelTimeoutMs()),
     },
   )
   if (!genRes.ok) {
@@ -805,8 +808,15 @@ async function renderShot(body: VisualTestRequest, cors: Record<string, string>,
 
 const SHOT_PROMPT_VERSION = 'shot-library-v2'   // v2 (2026-11-07): bag scenes + recreated bar/roastery
 
-serve(async (req) => {
+// Every model call in this request is capped by the request's deadline: 148 s
+// from arrival until budget_ms is read, then the caller's budget_ms.
+serve((req) => {
   const requestStart = Date.now()
+  const ref: DeadlineRef = { current: renderDeadline(undefined, Date.now, requestStart) }
+  return withRequestDeadline(ref, () => handleRequest(req, requestStart, ref))
+})
+
+async function handleRequest(req: Request, requestStart: number, ref: DeadlineRef): Promise<Response> {
   const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
@@ -820,6 +830,7 @@ serve(async (req) => {
     // Started at the request's arrival: every model call fits what is left of
     // the caller's budget and the 150 s idle timeout.
     const deadline = renderDeadline(body.budget_ms, Date.now, requestStart)
+    ref.current = deadline
     if (body.art_direction !== undefined) return await renderArtDirected(body, corsHeaders, deadline)
     if (body.shot_type !== undefined) {
       if (!isShotType(body.shot_type)) throw new Error(`unknown shot_type "${body.shot_type}"`)
@@ -1436,7 +1447,7 @@ text is inspiration; these are mandatory.`
     console.error('[visual-test] error:', err?.message)
     return jsonResponse({ error: err?.message ?? String(err) }, 500, corsHeaders)
   }
-})
+}
 
 // Which prompt architecture built this image. Every render result carries it so
 // approval rates can be compared per version (scripts/image-approval-report.sh).

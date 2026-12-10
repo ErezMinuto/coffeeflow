@@ -11,6 +11,8 @@
 // budget_ms; every model call here is capped at what is left of that, and
 // never more than MODEL_CALL_MAX_MS.
 
+import { AsyncLocalStorage } from 'node:async_hooks'
+
 export const NANO_BANANA_3 = 'gemini-nano-banana-3'
 export const NANO_BANANA_PRO = 'gemini-3-pro-image'
 export const DEFAULT_IMAGE_SIZE = '2K'
@@ -118,4 +120,23 @@ export async function renderWithFallback(
 export function shrinkDeadline(d: RenderDeadline, reserveMs: number): RenderDeadline {
   const remainingMs = () => Math.max(0, d.remainingMs() - reserveMs)
   return { remainingMs, callMs: () => Math.min(MODEL_CALL_MAX_MS, remainingMs()) }
+}
+
+// The current request's deadline, for model calls deep in helpers (caption,
+// brief rewrite, same-scene check, flash image) that do not take one as a
+// parameter. Per request (AsyncLocalStorage), so concurrent requests on one
+// isolate do not share it. `current` is replaced once the body (budget_ms)
+// has been read.
+export interface DeadlineRef { current: RenderDeadline }
+const requestDeadline = new AsyncLocalStorage<DeadlineRef>()
+
+export function withRequestDeadline<T>(ref: DeadlineRef, fn: () => Promise<T>): Promise<T> {
+  return requestDeadline.run(ref, fn)
+}
+
+// Timeout for one model call: what is left of the request's budget (at least
+// 1 ms, so a spent budget aborts at once), never above MODEL_CALL_MAX_MS.
+export function modelTimeoutMs(): number {
+  const ref = requestDeadline.getStore()
+  return Math.max(1, ref ? ref.current.callMs() : MODEL_CALL_MAX_MS)
 }

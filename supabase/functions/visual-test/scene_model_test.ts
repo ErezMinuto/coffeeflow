@@ -83,3 +83,19 @@ Deno.test('switch off: NB Pro alone', async () => {
   await renderWithFallback(async (m) => { calls.push(m); throw new Error('x') }, sceneModels(false), '1:1', false, renderDeadline(undefined, () => 0))
   assertEquals(calls, [NANO_BANANA_PRO])
 })
+
+Deno.test('request deadline: helpers read the current request budget, per request', async () => {
+  const { modelTimeoutMs, withRequestDeadline } = await import('./scene_model.ts')
+  assertEquals(modelTimeoutMs(), MODEL_CALL_MAX_MS)                        // outside a request
+  const ref = { current: renderDeadline(undefined, () => 0) }
+  await withRequestDeadline(ref, async () => {
+    assertEquals(modelTimeoutMs(), MODEL_CALL_MAX_MS - RESPONSE_RESERVE_MS)
+    ref.current = renderDeadline(30_000, () => 0)                          // budget_ms read
+    await Promise.resolve()
+    assertEquals(modelTimeoutMs(), 30_000 - RESPONSE_RESERVE_MS)
+    ref.current = renderDeadline(30_000, () => 1_000_000, 0)               // spent
+    assertEquals(modelTimeoutMs(), 1)
+  })
+  const other = { current: renderDeadline(50_000, () => 0) }
+  await withRequestDeadline(other, async () => assertEquals(modelTimeoutMs(), 50_000 - RESPONSE_RESERVE_MS))
+})
