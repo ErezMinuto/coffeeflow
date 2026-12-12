@@ -20,6 +20,7 @@ import { runLogged } from '../_shared/run_logged.ts'
 import { createSupabase, insertTasks } from '../seo-agent/db.ts'
 import { updateIfOwned } from './ownership.ts'
 import { unpostedVisualLabel, visualReuseReason } from './visual_reuse.ts'
+import { stripVisualFields } from './ig_post_brief.ts'
 import { isAdImageBrief } from '../_shared/ad_image_purpose.ts'
 import {
   callClaude,
@@ -144,17 +145,17 @@ const SHOT_LIBRARY_ENABLED = Deno.env.get('SHOT_LIBRARY_ENABLED') === 'true'
 
 // The caption on a parent visual's brief. Caption first: the mission writes the
 // caption with the visual, so the post that follows can reuse it verbatim.
-async function parentVisualCaption(
+async function parentVisualBrief(
   supabase: ReturnType<typeof createSupabase>, parentId: string,
-): Promise<string | null> {
+): Promise<Record<string, unknown> | null> {
   try {
     const { data, error } = await supabase
       .from('seo_tasks').select('brief_data').eq('id', parentId).maybeSingle()
     if (error) throw new Error(error.message)
-    const cap = (data?.brief_data as Record<string, unknown> | null)?.caption_he
-    return typeof cap === 'string' && cap.trim() ? cap.trim() : null
+    const bd = data?.brief_data
+    return bd && typeof bd === 'object' && !Array.isArray(bd) ? bd as Record<string, unknown> : null
   } catch (e: any) {
-    console.warn(`[mission-worker] parent caption lookup failed: ${e?.message ?? e}`)
+    console.warn(`[mission-worker] parent brief lookup failed: ${e?.message ?? e}`)
     return null
   }
 }
@@ -928,11 +929,21 @@ serve(runLogged('mission-worker', async (req, log) => {
         // post brings is replaced: on 2026-10-30 a story about manual
         // grinding shipped with a new, generic "cup of coffee" caption
         // written 20 minutes after the image.
-        const fromVisual = await parentVisualCaption(supabase, parent_task_id)
+        const parentBrief = await parentVisualBrief(supabase, parent_task_id)
+        const cap = parentBrief?.caption_he
+        const fromVisual = typeof cap === 'string' && cap.trim() ? cap.trim() : null
         const own = typeof rawBrief.caption_he === 'string' ? rawBrief.caption_he.trim() : ''
         if (fromVisual) {
           if (own && own !== fromVisual) newNotes.push('(instagram_post: used the caption written with its visual, not a new one. The caption is written once, before the image.)')
           rawBrief.caption_he = fromVisual
+        }
+        // The brief describes the post, never the image (ig_post_brief.ts):
+        // on 2026-12-05 a post brief named a Kenya bag while its visual was
+        // Jungle Java, and that misled the admin chat on 2026-12-11.
+        const stripped = stripVisualFields(rawBrief, parentBrief)
+        if (stripped.note) {
+          for (const k of stripped.removed) delete rawBrief[k]
+          newNotes.push(stripped.note)
         }
       }
       // Hard cadence caps at the authoritative point — the committed POST is exactly
