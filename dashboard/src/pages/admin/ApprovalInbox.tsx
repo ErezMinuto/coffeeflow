@@ -14,10 +14,16 @@
 // confirmation first: publishing an Instagram post, approving a site change, and
 // adding a proposed FAQ to its page. Site changes are backed up and can be undone
 // from the "recent site changes" list at the bottom (SEO agent build plan, Phase 0).
+//
+// An Instagram visual, even one that failed QA, has "approve and publish": it
+// files the post for THAT visual with its own caption (handle-seo-chat
+// visual_task.publish), and the post then appears here for the final
+// "publish". Visuals from the last 48 h that failed QA, were marked checked and
+// were never posted are listed too, so they can still be published.
 
 import { toast } from 'sonner'
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react'
-import { Check, X, MessageSquare, ExternalLink, ChevronLeft, AlertCircle, Undo2, Zap, CalendarClock } from 'lucide-react'
+import { Check, X, MessageSquare, ExternalLink, ChevronLeft, AlertCircle, Undo2, Zap, CalendarClock, Send } from 'lucide-react'
 import { supabase } from '../../lib/supabase'
 import { PanelHead, RefreshButton, LoadingRows, Empty, Tag } from './seoUi'
 import { ImageLightbox } from '../../components/shared/ImageLightbox'
@@ -160,6 +166,9 @@ function acceptNote(it: InboxItem): string | null {
   if (it.raw.task_type === 'technical_seo') return hasUnpublishedFaq(it)
     ? 'הוספה לעמוד מעלה את השאלות והתשובות שבפרטים לעמוד החי (עם בקשת אישור לפני). ה-FAQ הקודם נשמר, ואפשר לבטל מ"שינויים אחרונים באתר". לשינוי הניסוח: הנחיה לסוכן.'
     : 'סימון כנבדק רק מוציא את הפריט מהתיבה, ושום דבר אחר לא רץ.'
+  if (it.raw.task_type === 'visual_generation' && isIgVisual(it)) return it.raw._unposted
+    ? 'אישור ופרסום מכין פוסט מהתמונה הזו עם הכיתוב שלה. הפוסט מופיע כאן לאישור פרסום סופי.'
+    : 'אישור ופרסום מכין פוסט מהתמונה הזו עם הכיתוב שלה, והוא מופיע כאן לאישור פרסום סופי. סימון כנבדק רק מנקה את סימון האיכות, בלי לפרסם.'
   if (it.raw.task_type === 'visual_generation') return 'סימון כנבדק רק מנקה את סימון האיכות. התמונה לא מצורפת ולא מתפרסמת בשום מקום.'
   if (it.raw.task_type === 'instagram_post') return 'פרסום מעלה את הפוסט ל-@minuto_cafe (עם בקשת אישור לפני).'
   return 'אישור רק מוציא את הפריט מהתיבה, ושום דבר אחר לא רץ.'
@@ -226,12 +235,67 @@ async function loadInbox(): Promise<InboxItem[]> {
       targetUrl: d.targetUrl, imageUrl: t.result_data?.image_url ?? t.result_data?.carousel_slides?.[0]?.image_url,
       imageUrls: taskImages(t), raw: t })
   }
+  out.push(...await unpostedVisuals(new Set((tasks.data ?? []).map((t: any) => t.id))))
   for (const s of (sigs.data ?? []) as any[]) {
     out.push({ key: `signal:${s.id}`, kind: 'signal', id: s.id,
       group: s.kind === 'innovation_pitch' ? 'הצעות חדשנות: כלים ושיטות חדשים' : `בקשות הסוכן: ${SIGNAL_KIND_LABEL[s.kind] ?? s.kind.replace('_', ' ')}`, title: s.title,
       detail: [s.detail ?? '', s.leverage ? `תועלת: ${s.leverage}` : ''].filter(Boolean).join(' '), status: s.status, created: s.created_at, raw: s })
   }
   return out
+}
+
+const UNPOSTED_GROUP = 'תמונות לאינסטגרם שנכשלו בבקרת האיכות ולא פורסמו (48 שעות)'
+
+/** Instagram visuals from the last 48 h that failed QA, were marked checked
+ *  and have no post. Optional source: on error, none. */
+async function unpostedVisuals(alreadyListed: Set<string>): Promise<InboxItem[]> {
+  const since = new Date(Date.now() - 48 * 3600 * 1000).toISOString()
+  const { data, error } = await supabase.from('seo_tasks').select('id, task_type, task_subtype, brief_data, result_data, rationale, created_at, status')
+    .eq('task_type', 'visual_generation').eq('status', 'completed').gte('created_at', since)
+    .eq('result_data->>qa_passed', 'false').order('created_at', { ascending: false }).limit(50)
+  if (error || !data?.length) return []
+  const visuals = (data as any[]).filter(t => !alreadyListed.has(t.id) && isIgVisualRow(t) && !t.result_data?.rejected_via_ui_at)
+  if (!visuals.length) return []
+  const { data: posts, error: pErr } = await supabase.from('seo_tasks').select('parent_task_id')
+    .eq('task_type', 'instagram_post').in('parent_task_id', visuals.map(v => v.id))
+  if (pErr) return []
+  // Any post at all (even a rejected one) means it was handled: only never-posted visuals.
+  const posted = new Set((posts ?? []).map((p: any) => p.parent_task_id))
+  return visuals.filter(v => !posted.has(v.id)).map(t => {
+    const d = describeTask(t)
+    return { key: `task:${t.id}`, kind: 'task' as const, id: t.id, group: UNPOSTED_GROUP, title: d.title, detail: d.detail,
+      status: t.status, created: t.created_at, imageUrl: taskImages(t)[0], imageUrls: taskImages(t), raw: { ...t, _unposted: true } }
+  })
+}
+
+function isIgVisualRow(t: Record<string, any>): boolean {
+  const dest = String(t.brief_data?.destination ?? t.result_data?.destination ?? '').toLowerCase()
+  return t.task_type === 'visual_generation' && t.status === 'completed' && dest === 'ig_post' && taskImages(t).length > 0
+}
+
+const isIgVisual = (it: InboxItem): boolean => it.kind === 'task' && isIgVisualRow(it.raw)
+
+/** Approve and publish an Instagram visual: files the post for THIS visual,
+ *  which then waits here for the final "publish". */
+async function publishVisualItem(it: InboxItem): Promise<void> {
+  const failed = it.raw.result_data?.qa_passed === false
+  if (!window.confirm(`ליצור פוסט מהתמונה הזו, עם הכיתוב שלה?${failed ? ' התמונה נכשלה בבקרת האיכות האוטומטית.' : ''}\n\nהפוסט יוכן באינסטגרם ויופיע כאן לאישור פרסום סופי. שום דבר לא עולה לאוויר בלי הלחיצה הזו.`)) return
+  let r: Record<string, any>
+  try {
+    r = await siteAction({ action: 'visual_task.publish', task_id: it.id })
+  } catch (e: any) {
+    if (!e?.detail?.needs_confirm) throw e
+    const why = (e.detail.warnings ?? []).join('\n')
+    if (!window.confirm(`שימו לב:\n${why}\n\nליצור פוסט מהתמונה הזו בכל זאת?`)) return
+    r = await siteAction({ action: 'visual_task.publish', task_id: it.id, confirm_old_or_reused: true })
+  }
+  toast.success(`הפוסט ${r.media_type === 'story' ? '(סטורי) ' : ''}הוכן. הוא מופיע תחת "פוסטים לאינסטגרם" עם כפתור פרסום. אם עוד לא, הוא יופיע בעוד דקה.`)
+}
+
+async function currentResultData(id: string): Promise<Record<string, any>> {
+  const { data, error } = await supabase.from('seo_tasks').select('result_data').eq('id', id).single()
+  if (error) throw error
+  return (data?.result_data ?? {}) as Record<string, any>
 }
 
 /** The task's result_data as it is NOW, so an update never overwrites what a
@@ -257,7 +321,9 @@ async function rejectItem(it: InboxItem, reason: string): Promise<void> {
     await siteAction({ action: 'site_change.reject', change_id: it.id, reason })
     return
   } else if (it.kind === 'task') {
-    const rd = await freshResultData(it.id)
+    // An unposted visual was already marked checked (review_required false):
+    // rejecting it only records the reason, which drops it from the list.
+    const rd = it.raw._unposted ? await currentResultData(it.id) : await freshResultData(it.id)
     res = await supabase.from('seo_tasks').update({ result_data: { ...rd, review_required: false, rejected_via_ui_at: now, reject_reason: reason } }).eq('id', it.id)
   } else {
     res = await supabase.from('strategist_signals').update({ status: 'declined', decline_reason: reason, updated_at: now }).eq('id', it.id).eq('status', 'open')
@@ -319,6 +385,7 @@ async function approveItem(it: InboxItem): Promise<void> {
 
 function approveLabel(it: InboxItem): string | null {
   if (it.kind === 'campaign') return null            // reviewed and sent from Marketing
+  if (it.kind === 'task' && it.raw._unposted) return null   // already marked checked: only 'approve and publish'
   if (it.kind === 'rec') return it.status === 'proposed' ? 'אישור' : it.status === 'ready_for_review' ? 'טופל' : 'ליצור טיוטה בכל זאת'
   if (it.kind === 'task' && it.raw.task_type === 'instagram_post') {
     const fresh = Date.now() - new Date(it.raw.result_data?.prepared_at ?? it.created).getTime() < IG_CONTAINER_TTL_MS
@@ -673,7 +740,8 @@ export default function ApprovalInbox({ onGuide }: { onGuide: (text: string) => 
                           {it.kind === 'task' && <TaskDetails t={it.raw} />}
                           {it.kind === 'change' && <ChangeDetails c={it.raw} />}
                           <div className="flex flex-wrap items-center gap-0.5 mt-1 -ms-2.5">
-                            {ok && <button type="button" onClick={() => run(() => approveItem(it))} disabled={busy} className="act primary"><Check size={16} aria-hidden="true" /> {ok}</button>}
+                            {isIgVisual(it) && <button type="button" onClick={() => run(() => publishVisualItem(it))} disabled={busy} className="act primary"><Send size={16} aria-hidden="true" /> אישור ופרסום</button>}
+                            {ok && <button type="button" onClick={() => run(() => approveItem(it))} disabled={busy} className={`act${isIgVisual(it) ? '' : ' primary'}`}><Check size={16} aria-hidden="true" /> {ok}</button>}
                             {it.kind === 'change' && <button type="button" onClick={() => run(() => publishNowItem(it.id))} disabled={busy} className="act"><Zap size={16} aria-hidden="true" /> פרסום עכשיו</button>}
                             <button type="button" onClick={() => reject([it])} disabled={busy} className="act danger"><X size={16} aria-hidden="true" /> דחייה</button>
                             <button type="button" onClick={() => onGuide(guidePrompt(it))} className="act"><MessageSquare size={16} aria-hidden="true" /> הנחיה לסוכן</button>
