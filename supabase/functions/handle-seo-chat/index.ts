@@ -25,6 +25,8 @@ import { callerRole, forbidden, hasRole, jwtSub } from '../_shared/role_caller.t
 import { proposeChange } from '../_shared/site_change_log.ts'
 import { readPost, siteEnv } from '../_shared/site_io.ts'
 import { SITE_CHANGE_ACTIONS, applyDirect, handleSiteChangeAction, resolveWpId } from './site_changes.ts'
+import { checkVisualForPost, summarizeVisual, visualLine, type PostRow, type VisualRow } from './ig_visual_link.ts'
+import { VISUAL_PUBLISH_ACTION, publishVisual } from './visual_publish.ts'
 import { CHAT_SYSTEM_PROMPT } from '../seo-agent/prompts/chat.ts'
 import { applyPlannedShot, packshotCoffeeList, productsWithoutPackshot, withIgDestination, type ShotSlots } from '../_shared/shot_library.ts'
 import {
@@ -197,6 +199,7 @@ const TOOL_DEFINITIONS: ToolDefinition[] = [
         rationale:      { type: 'string', description: 'One-line justification surfaced in the admin UI.' },
         parent_task_id: { type: 'string', description: 'Optional UUID. REQUIRED for instagram_post (points at the visual_generation task that produces the image). Also used by visual_generation when it should attach to a specific text post.' },
         depends_on:     { type: 'array', items: { type: 'string' }, description: 'Optional UUIDs the worker should wait on before claiming this task.' },
+        confirm_visual_reuse: { type: 'boolean', description: 'instagram_post only. Set true ONLY when the admin explicitly asked to post this exact visual although it is older than 48 hours or already has a post. Never set it to get past a refusal on your own.' },
       },
       required: ['task_type', 'brief_data', 'rationale'],
     },
@@ -935,6 +938,27 @@ async function executeTool(
         if (task_type === 'instagram_post' && !parent_task_id) {
           return { ok: false, payload: { error: 'instagram_post requires parent_task_id (the visual_generation task whose image will be posted). Pass parent_task_id when calling queue_task.' } }
         }
+        // The visual the post will publish (2026-12-11: a 6-day-old Jungle Java
+        // visual was posted as "the Kenya story"). Refuse a visual that cannot
+        // be posted; refuse an old or already-posted one unless the admin asked
+        // for exactly that; and always hand back what the visual shows.
+        let parentVisual: ReturnType<typeof summarizeVisual> | null = null
+        if (task_type === 'instagram_post' && parent_task_id) {
+          const [{ data: pv }, { data: pposts }] = await Promise.all([
+            supabase.from('seo_tasks').select('id, task_type, status, created_at, brief_data, result_data').eq('id', parent_task_id).maybeSingle(),
+            supabase.from('seo_tasks').select('id, status, created_at, result_data').eq('task_type', 'instagram_post').eq('parent_task_id', parent_task_id),
+          ])
+          const posts = (pposts ?? []) as PostRow[]
+          const check = checkVisualForPost(pv as VisualRow | null, posts, Date.now(), { allowOldOrReused: input.confirm_visual_reuse === true })
+          parentVisual = pv ? summarizeVisual(pv as VisualRow, posts, Date.now()) : null
+          if (check.problems.length || check.warnings.length) {
+            return { ok: false, payload: {
+              error: `Not queued: ${[...check.problems, ...check.warnings].join('; ')}.` +
+                (check.problems.length ? '' : ' If this is not the visual the admin means, find the right one in RECENT INSTAGRAM VISUALS. If the admin explicitly asked for this exact visual, call again with confirm_visual_reuse: true.'),
+              parent_visual: parentVisual,
+            } }
+          }
+        }
         // CAPTION FIRST, THEN A SHOT (docs/image-pipeline/plan.md, owner
         // 2026-10-28). An IG visual carries the caption it is for and a shot
         // from the menu; carousels keep their slides. Flag off: the pick is
@@ -994,7 +1018,9 @@ async function executeTool(
           const workerKey = TASK_TYPE_TO_WORKER[task_type]
           if (workerKey) nudge = await nudgeWorker(workerKey)
         }
-        return { ok: true, payload: { task_id: row?.id ?? null, status: row?.status ?? 'pending', parent_task_id, depends_on, worker_nudged: nudge, ...(shotNote ? { shot_note: shotNote } : {}) } }
+        return { ok: true, payload: { task_id: row?.id ?? null, status: row?.status ?? 'pending', parent_task_id, depends_on, worker_nudged: nudge, ...(shotNote ? { shot_note: shotNote } : {}),
+          // Tell the admin which image this is (product, moment, date), so a wrong pick shows at once.
+          ...(parentVisual ? { parent_visual: parentVisual, say_to_admin: `This post publishes visual ${parentVisual.visual_task_id} from ${parentVisual.created_at.slice(0, 10)}: ${parentVisual.product ?? 'no product'}${parentVisual.moment ? `, ${parentVisual.moment}` : ''}.` } : {}) } }
       }
 
       case 'repoint_ig_to_visual': {
@@ -2516,7 +2542,37 @@ ${strategistBlock}
 ${snapBlock}
 
 10 most-recent seo_tasks (newest first):
-${tasksBlock}`
+${tasksBlock}
+
+=== RECENT INSTAGRAM VISUALS (last ${RECENT_VISUAL_HOURS}h, newest first) ===
+The visuals that can be posted now, with the product and moment each one shows and the posts already made from it. When the admin talks about an image ("the Kenya story"), find it HERE by product and date, and post exactly that visual_task_id. Older visuals named in earlier chats or old briefs are not "the image" unless the admin gives that id.
+${await recentVisualsBlock(supabase)}`
+}
+
+const RECENT_VISUAL_HOURS = 72
+
+// Fix for 2026-12-11: the 10-task list cut each brief to 200 characters and the
+// chat never saw the Kenya visual it was asked about.
+async function recentVisualsBlock(supabase: SupabaseClient): Promise<string> {
+  try {
+    const since = new Date(Date.now() - RECENT_VISUAL_HOURS * 3600_000).toISOString()
+    const { data: vs, error } = await supabase.from('seo_tasks')
+      .select('id, task_type, status, created_at, brief_data, result_data')
+      .eq('task_type', 'visual_generation').eq('status', 'completed').gte('created_at', since)
+      .order('created_at', { ascending: false }).limit(15)
+    if (error) return `(could not load: ${error.message})`
+    const visuals = (vs ?? []) as VisualRow[]
+    if (!visuals.length) return '(no completed visuals in this window)'
+    const { data: ps } = await supabase.from('seo_tasks')
+      .select('id, status, created_at, result_data, parent_task_id')
+      .eq('task_type', 'instagram_post').in('parent_task_id', visuals.map(v => v.id))
+    const byParent = new Map<string, PostRow[]>()
+    for (const p of (ps ?? []) as Array<PostRow & { parent_task_id: string }>) byParent.set(p.parent_task_id, [...(byParent.get(p.parent_task_id) ?? []), p])
+    const now = Date.now()
+    return visuals.map(v => visualLine(summarizeVisual(v, byParent.get(v.id) ?? [], now))).join('\n')
+  } catch (e) {
+    return `(could not load: ${e instanceof Error ? e.message : String(e)})`
+  }
 }
 
 // Render the learnings list in a scope-grouped, compact form. Keeping
@@ -2552,6 +2608,16 @@ serve(async (req: Request): Promise<Response> => {
       const approver = token ? jwtSub(token) : null
       if ((await callerRole(req)) !== 'admin' || !approver) return forbidden(CORS_HEADERS)
       const r = await handleSiteChangeAction(b.action, b as Record<string, unknown>, approver, createSupabase())
+      return jsonResponse(r.body, r.status)
+    }
+    // "Approve and publish" on an Instagram visual (visual_publish.ts). Same
+    // rule: a signed-in admin's own click, never the service key.
+    if (b?.action === VISUAL_PUBLISH_ACTION) {
+      const token = (req.headers.get('authorization') ?? '').match(/^Bearer\s+(.+)$/i)?.[1]?.trim() ?? ''
+      const approver = token ? jwtSub(token) : null
+      if ((await callerRole(req)) !== 'admin' || !approver) return forbidden(CORS_HEADERS)
+      // Wait for the IG worker to prepare the post, so it is in the inbox on refresh.
+      const r = await publishVisual(b as Record<string, unknown>, approver, createSupabase(), () => nudgeWorker('ig', { awaitMs: 25_000 }))
       return jsonResponse(r.body, r.status)
     }
   }
