@@ -31,6 +31,7 @@ import {
   type GoogleRow, type CampaignBudget, type KeywordDailyRow,
 } from "./google_signals.ts";
 import { fetchConversionSetupBlock } from "./conversion_setup.ts";
+import { emptyAnswerFallback, isEmptyAnswer, withRetryNudge } from "./strategist_answer.ts";
 import { loadGoogleAdsRules } from "../_shared/google_ads_rules.ts";
 
 const ANTHROPIC_KEY = Deno.env.get("ANTHROPIC_API_KEY") ?? "";
@@ -46,6 +47,13 @@ const MODEL_STRATEGIST = CLAUDE_DEFAULT_MODEL;
 // already timed out Sonnet 4.5 on the strategist prompts. 'low' keeps the
 // thinking short; raise it per call only after measuring the latency.
 const ADVISOR_EFFORT = "low" as const;
+
+// meta_ads_strategist's one retry when the model answers with no text: it runs
+// only if it can start this early, and is capped so the whole request stays
+// under the 150s gateway (the client otherwise sees a network error).
+const STRATEGIST_GATEWAY_MS       = 140_000;
+const STRATEGIST_RETRY_START_BY_MS = 95_000;
+const STRATEGIST_RETRY_MAX_MS     = 45_000;
 
 // Opus 5.5 can open a response with a thinking block, so content[0] is not
 // necessarily text. Read the text blocks by type.
@@ -2772,6 +2780,7 @@ ${dataSection}`;
   }
 
   if (body.agent === "meta_ads_strategist") {
+    const strategistStartedAt = Date.now();
     const question = (body as any).question as string | undefined;
     const history  = ((body as any).history ?? []) as Array<{ role: "user" | "assistant"; content: any }>;
     if (!question || typeof question !== "string" || !question.trim()) {
@@ -3414,6 +3423,7 @@ ${postsBlock}
       let toolCallsExecuted: Array<{ name: string; input: any; result: any }> = [];
       let finalAnswer = "";
       let totalTokens = 0;
+      let lastStop = "";
 
       for (let iter = 0; iter < 5; iter++) {
         const json = await anthropicShim({
@@ -3437,6 +3447,12 @@ ${postsBlock}
         // Aggregate any text blocks emitted this iteration (might come alongside tool_use).
         const textBlocks = (json.content ?? []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n");
         if (textBlocks) finalAnswer = textBlocks;
+        lastStop = json.stop_reason;
+        if (isEmptyAnswer(textBlocks) && json.stop_reason !== "tool_use") {
+          // The model's finish reason is the only clue to WHY a turn came back
+          // empty (max_tokens, malformed_function_call, safety, ...).
+          console.warn(`[meta_ads_strategist] empty turn iter=${iter} stop_reason=${json.stop_reason} out=${json.usage?.output_tokens ?? 0}`);
+        }
 
         if (json.stop_reason !== "tool_use") {
           // Done — Claude returned text-only.
@@ -3735,6 +3751,36 @@ ${postsBlock}
         // Append assistant's tool_use turn + our tool_result turn, loop again.
         messages.push({ role: "assistant", content: json.content });
         messages.push({ role: "user", content: toolResults });
+      }
+
+      // ── Never return an empty answer ─────────────────────────────────
+      // A turn can end with no text: a malformed tool call, thinking that ate
+      // the output budget, or 5 iterations of tool calls with no summary. The
+      // chat then showed an empty bubble. Ask once more for text only, if the
+      // 150 s gateway leaves room; otherwise say plainly that it failed.
+      if (isEmptyAnswer(finalAnswer)) {
+        const elapsed = Date.now() - strategistStartedAt;
+        if (elapsed < STRATEGIST_RETRY_START_BY_MS) {
+          try {
+            const retry = await anthropicShim({
+              model: CLAUDE_DEFAULT_MODEL,
+              max_tokens: 4000,
+              system: [{ type: "text", text: sysPromptStrategist, cache_control: { type: "ephemeral" } }],
+              tools,
+              messages: withRetryNudge(messages),
+            }, Math.min(STRATEGIST_RETRY_MAX_MS, STRATEGIST_GATEWAY_MS - elapsed));
+            totalTokens += (retry.usage?.input_tokens ?? 0) + (retry.usage?.output_tokens ?? 0);
+            // Text only: any tool call in the retry is ignored, never executed.
+            const retryText = (retry.content ?? []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n");
+            console.warn(`[meta_ads_strategist] empty-answer retry stop_reason=${retry.stop_reason} got_text=${!isEmptyAnswer(retryText)} (first stop_reason=${lastStop})`);
+            if (!isEmptyAnswer(retryText)) finalAnswer = retryText;
+          } catch (e: any) {
+            console.warn("[meta_ads_strategist] empty-answer retry failed:", e?.message);
+          }
+        } else {
+          console.warn(`[meta_ads_strategist] empty answer, no time to retry (elapsed=${elapsed}ms, stop_reason=${lastStop})`);
+        }
+        if (isEmptyAnswer(finalAnswer)) finalAnswer = emptyAnswerFallback(toolCallsExecuted.map((t) => t.name));
       }
 
       // Compliance sweep on the final answer (catches competitor names that
