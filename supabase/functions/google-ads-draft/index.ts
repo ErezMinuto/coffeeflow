@@ -41,7 +41,7 @@ import { checkForwardBudget } from '../_shared/ad_budget_guard.ts'
 // Callers must present the service-role key (see isServiceCaller). verify_jwt
 // is off, so without that check anyone could edit, enable or delete campaigns.
 
-const ADS_API = 'https://googleads.googleapis.com/v24'
+const ADS_API = 'https://googleads.googleapis.com/v26'
 
 // Israel. Hebrew + English are the languages Minuto advertises in.
 const GEO_ISRAEL = 'geoTargetConstants/2376'
