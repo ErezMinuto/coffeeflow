@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { supabase } from '../../lib/supabase';
 import './weizmann.css';
 
@@ -21,6 +21,19 @@ const FIELD_ERRORS = {
   room: 'יש למלא חדר',
   items: 'יש לבחור לפחות מוצר אחד',
 };
+
+const ADD_ERRORS = {
+  rate_limited: 'יותר מדי חיפושים ברצף. אפשר לנסות שוב בעוד כמה דקות.',
+  not_sellable: 'המוצר הזה לא זמין כרגע.',
+  no_mflow_match: 'לא הצלחנו להוסיף את המוצר הזה כרגע. צוות מינוטו קיבל הודעה.',
+};
+
+async function invoke(action, body = {}) {
+  const { data, error } = await supabase.functions.invoke('weizmann-orders', { body: { action, ...body } });
+  if (data) return data;
+  if (error?.context?.json) { try { return await error.context.json(); } catch { /* none */ } }
+  return { ok: false, error: 'failed' };
+}
 
 function Confirm({ token }) {
   const [state, setState] = useState({ phase: 'working' });
@@ -125,32 +138,63 @@ export default function WeizmannOrderForm() {
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState(false);
   const [serverError, setServerError] = useState('');
+  // Shop search: products added beyond the fixed list, quick picks, results.
+  const [added, setAdded] = useState([]);
+  const [extras, setExtras] = useState([]);
+  const [searchOn, setSearchOn] = useState(false);
+  const [q, setQ] = useState('');
+  const [results, setResults] = useState(null);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState('');
+  const [adding, setAdding] = useState(null);
+  const [addedWoo, setAddedWoo] = useState([]);
+  const searchSeq = useRef(0);
 
   useEffect(() => {
     if (token || poToken) return;
     supabase.functions.invoke('weizmann-orders', { body: { action: 'catalog' } }).then(({ data }) => {
       if (data?.ok) {
         setProducts(data.products);
+        setExtras(data.extras || []);
+        setSearchOn(!!data.search_enabled);
         setLines(Object.fromEntries(data.products.map((p) => [p.product_id, { variation_id: p.variations[0]?.variation_id ?? null, qty: 0 }])));
       } else setLoadError(true);
     });
   }, [token, poToken]);
 
+  // Search as they type, after a short pause. Only the latest answer is shown.
+  useEffect(() => {
+    const term = q.trim();
+    if (term.length < 2) { setResults(null); setSearching(false); return undefined; }
+    const seq = ++searchSeq.current;
+    setSearching(true);
+    const t = setTimeout(async () => {
+      const r = await invoke('search', { q: term });
+      if (seq !== searchSeq.current) return;
+      setSearching(false);
+      if (r.ok) { setResults(r.results); setSearchError(''); }
+      else { setResults(null); setSearchError(r.error === 'rate_limited' ? ADD_ERRORS.rate_limited : 'החיפוש לא הצליח. אפשר לנסות שוב.'); }
+    }, 700);
+    return () => clearTimeout(t);
+  }, [q]);
+
+  const allProducts = useMemo(() => [...(products || []), ...added], [products, added]);
   // Units per bulk group (capsules: all types together), for the bulk price.
   const groupQty = useMemo(() => {
     const m = {};
-    (products || []).forEach((p) => { if (p.bulk_group) m[p.bulk_group] = (m[p.bulk_group] || 0) + (lines[p.product_id]?.qty || 0); });
+    allProducts.forEach((p) => { if (p.bulk_group) m[p.bulk_group] = (m[p.bulk_group] || 0) + (lines[p.product_id]?.qty || 0); });
     return m;
-  }, [products, lines]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [products, added, lines]);
   const unitPrice = (p, v) => (p.bulk_group && p.bulk_price > 0 && p.bulk_min_qty && (groupQty[p.bulk_group] || 0) >= p.bulk_min_qty && p.bulk_price < v.price_inc_tax
     ? p.bulk_price : v.price_inc_tax);
-  const chosen = useMemo(() => (products || []).flatMap((p) => {
+  const chosen = useMemo(() => allProducts.flatMap((p) => {
     const l = lines[p.product_id];
     if (!l || !(l.qty > 0)) return [];
     const v = p.variations.find((x) => x.variation_id === l.variation_id) || p.variations[0];
     return [{ product_id: p.product_id, variation_id: v.variation_id, qty: l.qty, price: unitPrice(p, v) }];
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [products, lines, groupQty]);
+  }), [allProducts, lines, groupQty]);
   const subtotal = chosen.reduce((s, i) => s + i.qty * i.price, 0);
   const shipping = subtotal > 0 && subtotal < FREE_SHIPPING_FROM ? SHIPPING_FEE : 0;
 
@@ -161,6 +205,24 @@ export default function WeizmannOrderForm() {
   const setLine = (id, patch) => setLines((ls) => ({ ...ls, [id]: { ...ls[id], ...patch } }));
   // From the latest state, so fast repeated clicks are all counted.
   const bump = (id, delta) => setLines((ls) => ({ ...ls, [id]: { ...ls[id], qty: Math.min(100, Math.max(0, (ls[id]?.qty || 0) + delta)) } }));
+
+  // Put a product in the order (quantity at least 1), from a quick pick or a search result.
+  function addProduct(p) {
+    if (!allProducts.some((x) => x.product_id === p.product_id)) setAdded((a) => [...a, p]);
+    setLines((ls) => ({
+      ...ls,
+      [p.product_id]: { variation_id: ls[p.product_id]?.variation_id ?? p.variations[0]?.variation_id ?? null, qty: Math.max(1, ls[p.product_id]?.qty || 0) },
+    }));
+    setErrors((e) => e.filter((k) => k !== 'items'));
+  }
+  async function addFromSearch(r) {
+    setAdding(r.woo_id);
+    setSearchError('');
+    const res = await invoke('resolve', { woo_id: r.woo_id });
+    setAdding(null);
+    if (res.ok) { addProduct(res.product); setAddedWoo((w) => [...w, r.woo_id]); }
+    else setSearchError(ADD_ERRORS[res.error] || 'ההוספה לא הצליחה. אפשר לנסות שוב.');
+  }
 
   async function submit(e) {
     e.preventDefault();
@@ -200,6 +262,33 @@ export default function WeizmannOrderForm() {
   }
 
   const err = (k) => errors.includes(k) && <div className="wz-field-err">{FIELD_ERRORS[k]}</div>;
+  const productRow = (p, selectLabel) => {
+    const l = lines[p.product_id] || { qty: 0 };
+    const v = p.variations.find((x) => x.variation_id === l.variation_id) || p.variations[0];
+    return (
+      <div key={p.product_id} className={`wz-prod${l.qty > 0 ? ' on' : ''}`}>
+        <div className="wz-prod-name">
+          <b>{p.name}</b>
+          {unitPrice(p, v) < v.price_inc_tax
+            ? <span><s>{shekel(v.price_inc_tax)}</s> {shekel(unitPrice(p, v))}</span>
+            : <span>{shekel(v.price_inc_tax)}</span>}
+          {p.bulk_price > 0 && p.bulk_min_qty && <span className="wz-bulk">{shekel(p.bulk_price)} לחבילה מ־{p.bulk_min_qty} חבילות קפסולות (כל הסוגים יחד)</span>}
+        </div>
+        {p.variations.length > 1 && (
+          <select aria-label={`${selectLabel}${p.name}`} value={l.variation_id ?? ''} onChange={(e) => setLine(p.product_id, { variation_id: Number(e.target.value) })}>
+            {p.variations.map((x) => <option key={x.variation_id} value={x.variation_id}>{grindLabel(x.name)}</option>)}
+          </select>
+        )}
+        <div className="wz-qty">
+          <button type="button" aria-label="פחות" onClick={() => bump(p.product_id, -1)}>−</button>
+          <span aria-live="polite">{l.qty || 0}</span>
+          <button type="button" aria-label="עוד" onClick={() => bump(p.product_id, 1)}>+</button>
+        </div>
+      </div>
+    );
+  };
+  const picks = extras.filter((p) => !added.some((a) => a.product_id === p.product_id));
+
 
   return (
     <div className="wz-public">
@@ -236,33 +325,49 @@ export default function WeizmannOrderForm() {
           <legend>מוצרים</legend>
           {!products && !loadError && <p className="wz-sub">טוען מוצרים…</p>}
           {loadError && <p className="wz-err">לא הצלחנו לטעון את רשימת המוצרים. אפשר לרענן את הדף.</p>}
-          {products && products.map((p) => {
-            const l = lines[p.product_id] || { qty: 0 };
-            const v = p.variations.find((x) => x.variation_id === l.variation_id) || p.variations[0];
-            return (
-              <div key={p.product_id} className={`wz-prod${l.qty > 0 ? ' on' : ''}`}>
-                <div className="wz-prod-name">
-                  <b>{p.name}</b>
-                  {unitPrice(p, v) < v.price_inc_tax
-                    ? <span><s>{shekel(v.price_inc_tax)}</s> {shekel(unitPrice(p, v))}</span>
-                    : <span>{shekel(v.price_inc_tax)}</span>}
-                  {p.bulk_price > 0 && p.bulk_min_qty && <span className="wz-bulk">{shekel(p.bulk_price)} לחבילה מ־{p.bulk_min_qty} חבילות קפסולות (כל הסוגים יחד)</span>}
-                </div>
-                {p.variations.length > 1 && (
-                  <select aria-label={`סוג טחינה ל${p.name}`} value={l.variation_id ?? ''} onChange={(e) => setLine(p.product_id, { variation_id: Number(e.target.value) })}>
-                    {p.variations.map((x) => <option key={x.variation_id} value={x.variation_id}>{grindLabel(x.name)}</option>)}
-                  </select>
-                )}
-                <div className="wz-qty">
-                  <button type="button" aria-label="פחות" onClick={() => bump(p.product_id, -1)}>−</button>
-                  <span aria-live="polite">{l.qty || 0}</span>
-                  <button type="button" aria-label="עוד" onClick={() => bump(p.product_id, 1)}>+</button>
-                </div>
-              </div>
-            );
-          })}
+          {products && products.map((p) => productRow(p, 'סוג טחינה ל'))}
           {err('items')}
         </fieldset>
+
+        {products && (searchOn || added.length > 0) && (
+          <fieldset>
+            <legend>מוצרים נוספים מהחנות</legend>
+            {added.map((p) => productRow(p, 'אפשרות ל'))}
+            {searchOn && (
+              <>
+                {picks.length > 0 && (
+                  <div className="wz-picks">
+                    <span className="wz-picks-label">הוזמנו בעבר:</span>
+                    {picks.map((p) => (
+                      <button key={p.product_id} type="button" className="wz-pick" onClick={() => addProduct(p)}>+ {p.name}</button>
+                    ))}
+                  </div>
+                )}
+                <label htmlFor="wz-search">מה עוד צריך? אפשר לכתוב במילים שלך</label>
+                <input id="wz-search" type="search" value={q} onChange={(e) => setQ(e.target.value)} autoComplete="off" enterKeyHint="search"
+                  onKeyDown={(e) => { if (e.key === 'Enter') e.preventDefault(); }}
+                  placeholder="למשל: נוזל לניקוי אבנית לג׳ורה, פילטרים לניבונה, כוסות נייר" />
+                {searching && <p className="wz-sub" aria-live="polite">מחפשים…</p>}
+                {searchError && <p className="wz-err">{searchError}</p>}
+                {!searching && results && results.length === 0 && <p className="wz-sub">לא מצאנו התאמה. אפשר לנסות לנסח אחרת או לכתוב את שם המותג.</p>}
+                {!searching && results && results.length > 0 && (
+                  <ul className="wz-results" aria-label="תוצאות חיפוש">
+                    {results.map((r) => (
+                      <li key={r.woo_id} className="wz-result">
+                        {r.image_url ? <img src={r.image_url} alt="" loading="lazy" /> : <span className="wz-result-img" aria-hidden="true" />}
+                        <div className="wz-result-name"><b>{r.name}</b>{r.price != null && <span>{shekel(r.price)}</span>}</div>
+                        {addedWoo.includes(r.woo_id)
+                          ? <span className="wz-added">בהזמנה</span>
+                          : <button type="button" className="wz-add" disabled={adding === r.woo_id}
+                              onClick={() => addFromSearch(r)}>{adding === r.woo_id ? 'מוסיף…' : 'הוספה'}</button>}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </>
+            )}
+          </fieldset>
+        )}
 
         <div className="wz-total">
           <div><span>סכום ביניים</span><span>{shekel(subtotal)}</span></div>

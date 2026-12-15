@@ -6,7 +6,13 @@
  * contact is ever created. The requester lives only in the sale notes.
  *
  * Public (the order form; anyone, so every input is re-checked here):
- *   catalog                         → products + prices (from weizmann_catalog)
+ *   catalog                         → featured products + prices (from weizmann_catalog),
+ *                                     the shop products ordered before (extras), and
+ *                                     whether AI search is on
+ *   search   {q}                     → AI + keyword search over every website product
+ *   resolve  {woo_id}                → website product → its MFlow product, cached in
+ *                                     weizmann_catalog (featured=false) and returned
+ *                                     in the catalog shape, so it can be ordered
  *   request  {name, phone, email, building, floor, room, items, website}
  *                                   → stores the order, emails a confirm link
  *                                     (only @weizmann.ac.il addresses)
@@ -27,7 +33,9 @@
  *   mark_shipped   {order_id, tracking_number, packed_by}
  *   cancel         {order_id}
  *   po_file_url    {po_id}                 → short-lived signed URL of the PO PDF
- *   refresh_catalog                         → re-reads prices/variations from MFlow
+ *   refresh_catalog                         → re-reads prices/variations of the featured
+ *                                             list from MFlow (searched products refresh
+ *                                             themselves on resolve after 3 days)
  *
  * Deploy: in NO_VERIFY_JWT (scripts/deploy-functions.sh); the gates are here.
  * Docs: docs/weizmann-orders.md
@@ -40,6 +48,10 @@ import { isStaff, jwtSub } from "../_shared/role_caller.ts";
 import { constantTimeEqual } from "../_shared/constant_time.ts";
 import { sendOwnerEmail } from "../_shared/email.ts";
 import { claudeBody, claudeHeaders, claudeText } from "../_shared/claude.ts";
+import {
+  catalogLines, cleanQuery, dedupeShop, keywordMatches, mergeResults, mflowList, orderFrequency, parseIds,
+  pickMflowMatch, SEARCH_SYSTEM, type ShopProduct, wooPrice,
+} from "./search.ts";
 import {
   type CatalogRow, convertBody, findDoc, matchPo, matchPoForOrder, normalisePoNumber, quoteBody, sellNotes, validateRequest,
 } from "./logic.ts";
@@ -64,7 +76,7 @@ const CORS = {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
 
-const PUBLIC_ACTIONS = new Set(["catalog", "request", "confirm", "po_upload"]);
+const PUBLIC_ACTIONS = new Set(["catalog", "request", "confirm", "po_upload", "search", "resolve"]);
 const STAFF_ACTIONS  = new Set(["po_ingest", "assign_po", "ignore_po", "issue_invoice", "mark_invoice_sent", "mark_shipped", "cancel", "po_file_url", "refresh_catalog"]);
 
 // ── MFlow: 30 req/min with a penalty cooldown, so keep a 2.2 s gap ──────────
@@ -122,16 +134,206 @@ async function loadCatalog(supabase: Supa): Promise<CatalogRow[]> {
   return (data ?? []) as CatalogRow[];
 }
 
+const orderable = (r: CatalogRow) => r.active && r.variations.some((v) => v.price_inc_tax > 0);
+const publicProduct = (r: CatalogRow & { image_url?: string | null }) => ({
+  product_id: r.product_id, name: r.name, variations: r.variations.filter((v) => v.price_inc_tax > 0),
+  bulk_group: r.bulk_group ?? null, bulk_min_qty: r.bulk_min_qty ?? null, bulk_price: r.bulk_price != null ? Number(r.bulk_price) : null,
+  image_url: r.image_url ?? null,
+});
+
 // ── public: catalog ─────────────────────────────────────────────────────────
 async function handleCatalog(supabase: Supa) {
-  const rows = (await loadCatalog(supabase)).filter((r) => r.active && r.variations.some((v) => v.price_inc_tax > 0));
+  const all = (await loadCatalog(supabase)) as Array<CatalogRow & { featured?: boolean; image_url?: string | null }>;
+  const rows = all.filter((r) => r.featured !== false && orderable(r));
+  // Searched products someone already ordered, most often first: one tap next time.
+  const { data: past } = await supabase.from("weizmann_orders").select("items").order("created_at", { ascending: false }).limit(300);
+  const freq = orderFrequency(past ?? []);
+  const extras = all.filter((r) => r.featured === false && orderable(r) && freq.has(r.product_id))
+    .sort((a, b) => (freq.get(b.product_id) ?? 0) - (freq.get(a.product_id) ?? 0)).slice(0, 12);
   return json({
     ok: true,
-    products: rows.map((r) => ({
-      product_id: r.product_id, name: r.name, variations: r.variations.filter((v) => v.price_inc_tax > 0),
-      bulk_group: r.bulk_group ?? null, bulk_min_qty: r.bulk_min_qty ?? null, bulk_price: r.bulk_price != null ? Number(r.bulk_price) : null,
-    })),
+    products: rows.map(publicProduct),
+    extras: extras.map(publicProduct),
+    search_enabled: await searchEnabled(supabase),
   });
+}
+
+// ── public: AI search over the whole shop ───────────────────────────────────
+// Read at most once a minute per isolate. A missing row means on.
+let searchFlag = { at: 0, on: true };
+async function searchEnabled(supabase: Supa): Promise<boolean> {
+  if (Date.now() - searchFlag.at < 60_000) return searchFlag.on;
+  const { data } = await supabase.from("ops_profile").select("value").eq("key", "weizmann_ai_search").maybeSingle();
+  searchFlag = { at: Date.now(), on: data?.value?.enabled !== false };
+  return searchFlag.on;
+}
+
+// Every website product the daily sync saw in the last 3 days (a product
+// removed from the site stops being seen, so it drops out on its own).
+let shopCache: { at: number; rows: ShopProduct[]; lines: string; ids: Set<number> } | null = null;
+async function loadShop(supabase: Supa) {
+  if (shopCache && Date.now() - shopCache.at < 10 * 60_000) return shopCache;
+  const since = new Date(Date.now() - 3 * 86_400_000).toISOString();
+  const rows: ShopProduct[] = [];
+  for (let from = 0; from < 10_000; from += 1000) {
+    const { data, error } = await supabase.from("woo_products")
+      .select("woo_id,name,categories,sku,price,image_url,permalink").gte("synced_at", since)
+      .order("woo_id").range(from, from + 999);
+    if (error) throw new Error(`woo_products: ${error.message}`);
+    rows.push(...(data ?? []));
+    if (!data || data.length < 1000) break;
+  }
+  const shop = dedupeShop(rows);
+  shopCache = { at: Date.now(), rows: shop, lines: catalogLines(shop), ids: new Set(shop.map((r) => r.woo_id)) };
+  return shopCache;
+}
+
+function clientIp(req: Request): string {
+  return (req.headers.get("x-forwarded-for") ?? "").split(",")[0].trim() || req.headers.get("cf-connecting-ip") || "unknown";
+}
+
+/** Per IP 40 calls / 10 min, all callers 800 / hour. Records the call when allowed. */
+async function allowSearchCall(supabase: Supa, ip: string, kind: "search" | "resolve"): Promise<boolean> {
+  const ipHash = await sha256Hex(new TextEncoder().encode(`weizmann-search:${ip}`));
+  const tenMin = new Date(Date.now() - 10 * 60_000).toISOString();
+  const hour   = new Date(Date.now() - 3_600_000).toISOString();
+  const [{ count: mine }, { count: all }] = await Promise.all([
+    supabase.from("weizmann_search_hits").select("id", { count: "exact", head: true }).eq("ip_hash", ipHash).gte("created_at", tenMin),
+    supabase.from("weizmann_search_hits").select("id", { count: "exact", head: true }).gte("created_at", hour),
+  ]);
+  if ((mine ?? 0) >= 40 || (all ?? 0) >= 800) return false;
+  await supabase.from("weizmann_search_hits").insert({ ip_hash: ipHash, kind });
+  return true;
+}
+
+async function aiPick(lines: string, query: string, known: Set<number>, log: Logger): Promise<number[]> {
+  if (!ANTHROPIC_KEY) return [];
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 25_000);
+  try {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST", headers: claudeHeaders(ANTHROPIC_KEY), signal: ctl.signal,
+      body: JSON.stringify(claudeBody({
+        system: [
+          { type: "text", text: SEARCH_SYSTEM },
+          // The catalog block is identical between calls, so it is served from the prompt cache.
+          { type: "text", text: `Catalog:\n${lines}`, cache_control: { type: "ephemeral" } },
+        ],
+        messages: [{ role: "user", content: `Request: ${query}` }],
+        effort: "low",
+      })),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) { log.warn("search.ai_failed", "Claude call failed", { status: res.status, message: String(data?.error?.message ?? "").slice(0, 200) }); return []; }
+    return parseIds(claudeText(data), known);
+  } catch (e) {
+    log.warn("search.ai_failed", "Claude call failed", { error: e instanceof Error ? e.message : String(e) });
+    return [];
+  } finally { clearTimeout(timer); }
+}
+
+async function handleSearch(supabase: Supa, log: Logger, body: Record<string, unknown>, ip: string) {
+  if (!(await searchEnabled(supabase))) return json({ ok: false, error: "search_off" }, 403);
+  const q = cleanQuery(body.q);
+  if (q.length < 2) return json({ ok: true, results: [] });
+  if (!(await allowSearchCall(supabase, ip, "search"))) return json({ ok: false, error: "rate_limited" }, 429);
+  const shop = await loadShop(supabase);
+  const ids = mergeResults(await aiPick(shop.lines, q, shop.ids, log), keywordMatches(shop.rows, q));
+  const byId = new Map(shop.rows.map((r) => [r.woo_id, r]));
+  const results = ids.map((id) => byId.get(id)!).map((r) => ({ woo_id: r.woo_id, name: r.name, price: wooPrice(r.price), image_url: r.image_url }));
+  log.info("search.done", "searched", { q_len: q.length, results: results.length });
+  return json({ ok: true, results });
+}
+
+// ── public: resolve a website product to an orderable MFlow product ─────────
+let mflowIds: { at: number; bySku: Map<string, number> } | null = null;
+async function mflowIdBySku(sku: string): Promise<number | null> {
+  if (!mflowIds || Date.now() - mflowIds.at > 15 * 60_000) {
+    const r = await mflow("/api/v3/products/ids");
+    const list = r.data?.data?.products ?? [];
+    if (!r.ok || !Array.isArray(list)) return null;
+    const bySku = new Map<string, number>();
+    for (const p of list) if (p?.sku) bySku.set(String(p.sku).trim(), Number(p.id));
+    mflowIds = { at: Date.now(), bySku };
+  }
+  return mflowIds.bySku.get(sku.trim()) ?? null;
+}
+
+async function findMflowProduct(wp: ShopProduct): Promise<number | null> {
+  if (wp.sku) {
+    const id = await mflowIdBySku(wp.sku);
+    if (id) return id;
+  }
+  for (const term of [wp.sku, wp.name].filter(Boolean) as string[]) {
+    const r = await mflow(`/api/v3/products/search?search=${encodeURIComponent(term)}&per_page=25`);
+    const id = r.ok ? pickMflowMatch(mflowList(r.data), wp.sku, wp.name) : null;
+    if (id) return id;
+  }
+  return null;
+}
+
+async function readMflowProduct(productId: number) {
+  const r = await mflow(`/api/v3/products/view/${productId}`);
+  const p = r.data?.data?.product ?? r.data?.data;
+  if (!r.ok || !p) return { ok: false as const, error: mflowError(r) };
+  const price = (x: any) => Number(x?.sell_price?.price_inc_tax ?? x?.price_inc_tax ?? 0);
+  const variations = p.type === "variable"
+    ? (p.variations ?? []).filter((v: any) => !v.is_inactive && !v.deleted_at).map((v: any) => ({ variation_id: Number(v.id), name: String(v.name ?? ""), price_inc_tax: price(v) }))
+    : [{ variation_id: null, name: "", price_inc_tax: price(p.variations?.[0] ?? p) }];
+  return { ok: true as const, type: p.type as string, unit_id: p.unit_id ?? null, variations, sellable: !p.is_inactive && !p.not_for_selling };
+}
+
+async function handleResolve(supabase: Supa, log: Logger, body: Record<string, unknown>, ip: string) {
+  if (!(await searchEnabled(supabase))) return json({ ok: false, error: "search_off" }, 403);
+  const wooId = Number(body.woo_id);
+  if (!Number.isInteger(wooId) || wooId <= 0) return json({ ok: false, error: "invalid" }, 400);
+  const shop = await loadShop(supabase);
+  const wp = shop.rows.find((r) => r.woo_id === wooId);
+  if (!wp) return json({ ok: false, error: "not_found" }, 404);
+
+  // Already resolved and fresh: no MFlow call.
+  const { data: cached } = await supabase.from("weizmann_catalog").select("*").eq("woo_id", wooId).limit(1).maybeSingle();
+  const fresh = cached?.prices_refreshed_at && Date.now() - new Date(cached.prices_refreshed_at).getTime() < 3 * 86_400_000;
+  if (cached && fresh) {
+    return orderable(cached) ? json({ ok: true, product: publicProduct(cached) }) : json({ ok: false, error: "not_sellable" }, 409);
+  }
+
+  if (!(await allowSearchCall(supabase, ip, "resolve"))) return json({ ok: false, error: "rate_limited" }, 429);
+  const productId = cached?.product_id ?? await findMflowProduct(wp);
+  if (!productId) {
+    log.warn("resolve.no_mflow_match", "website product has no MFlow product", { woo_id: wooId, sku: wp.sku, name: wp.name });
+    // Tell the team once a day per product, so the SKU can be fixed in MFlow or on the site.
+    const dayAgo = new Date(Date.now() - 86_400_000).toISOString();
+    const { count } = await supabase.from("system_logs").select("id", { count: "exact", head: true })
+      .eq("event", "resolve.no_mflow_match").gte("ts", dayAgo).contains("data", { woo_id: wooId });
+    if ((count ?? 0) === 0) {
+      await sendOwnerEmail({
+        to: PO_EMAIL, fromName: "CoffeeFlow",
+        subject: `טופס ויצמן: מוצר מהאתר בלי התאמה ב־MFlow (${wp.name.slice(0, 60)})`,
+        html: emailShell(`<p>מישהו/י במכון ויצמן ניסה/תה להוסיף מוצר שלא נמצאה לו התאמה ב־MFlow:</p>` +
+          `<p><b>${esc(wp.name)}</b><br>מק״ט באתר: ${esc(wp.sku || "אין")}${wp.permalink ? `<br><a href="${esc(wp.permalink)}">עמוד המוצר</a>` : ""}</p>` +
+          `<p>כדי שאפשר יהיה להזמין אותו, המק״ט באתר צריך להיות זהה למק״ט ב־MFlow.</p>`),
+      }).catch(() => "failed");
+    }
+    return json({ ok: false, error: "no_mflow_match" }, 404);
+  }
+  const m = await readMflowProduct(productId);
+  if (!m.ok) { log.warn("resolve.mflow_failed", m.error, { woo_id: wooId, product_id: productId }); return json({ ok: false, error: "mflow_failed" }, 502); }
+
+  const fields = {
+    woo_id: wooId, sku: wp.sku, image_url: wp.image_url,
+    product_type: m.type, unit_id: m.unit_id, variations: m.variations, prices_refreshed_at: new Date().toISOString(),
+  };
+  // A product already on the curated list keeps its name, place and featured flag.
+  const { data: existing } = await supabase.from("weizmann_catalog").select("product_id,active").eq("product_id", productId).maybeSingle();
+  const write = existing
+    ? supabase.from("weizmann_catalog").update({ ...fields, active: m.sellable ? existing.active : false }).eq("product_id", productId)
+    : supabase.from("weizmann_catalog").insert({ product_id: productId, name: wp.name.slice(0, 160), sort: 500, featured: false, active: m.sellable, ...fields });
+  const { error } = await write;
+  if (error) throw new Error(`catalog write: ${error.message}`);
+  const { data: row } = await supabase.from("weizmann_catalog").select("*").eq("product_id", productId).single();
+  log.info("resolve.done", "website product resolved", { woo_id: wooId, product_id: productId, cached: !!existing });
+  return orderable(row) ? json({ ok: true, product: publicProduct(row) }) : json({ ok: false, error: "not_sellable" }, 409);
 }
 
 // ── public: request ─────────────────────────────────────────────────────────
@@ -479,21 +681,18 @@ async function handlePoFileUrl(supabase: Supa, body: Record<string, unknown>) {
 }
 
 async function handleRefreshCatalog(supabase: Supa, log: Logger) {
-  const rows = await loadCatalog(supabase);
+  const rows = (await loadCatalog(supabase)) as Array<CatalogRow & { featured?: boolean }>;
   const results: Record<string, string> = {};
-  for (const row of rows.filter((r) => r.active)) {
-    const r = await mflow(`/api/v3/products/view/${row.product_id}`);
-    const p = r.data?.data?.product ?? r.data?.data;
-    if (!r.ok || !p) { results[row.product_id] = mflowError(r); continue; }
-    const price = (x: any) => Number(x?.sell_price?.price_inc_tax ?? x?.price_inc_tax ?? 0);
-    const variations = p.type === "variable"
-      ? (p.variations ?? []).filter((v: any) => !v.is_inactive && !v.deleted_at).map((v: any) => ({ variation_id: Number(v.id), name: String(v.name ?? ""), price_inc_tax: price(v) }))
-      : [{ variation_id: null, name: "", price_inc_tax: price(p.variations?.[0] ?? p) }];
+  // The featured list only: searched products refresh themselves on resolve,
+  // and MFlow's 30 req/min would make a whole-shop pass outlive the function.
+  for (const row of rows.filter((r) => r.active && r.featured !== false)) {
+    const m = await readMflowProduct(row.product_id);
+    if (!m.ok) { results[row.product_id] = m.error; continue; }
     await supabase.from("weizmann_catalog").update({
-      product_type: p.type, unit_id: p.unit_id ?? null, variations,
-      active: !p.is_inactive && !p.not_for_selling ? row.active : false, prices_refreshed_at: new Date().toISOString(),
+      product_type: m.type, unit_id: m.unit_id, variations: m.variations,
+      active: m.sellable ? row.active : false, prices_refreshed_at: new Date().toISOString(),
     }).eq("product_id", row.product_id);
-    results[row.product_id] = `${variations.length} variations`;
+    results[row.product_id] = `${m.variations.length} variations`;
   }
   log.info("catalog.refreshed", "prices re-read from MFlow", { products: Object.keys(results).length });
   return json({ ok: true, results });
@@ -530,6 +729,8 @@ serve(async (req) => {
     let res: Response;
     switch (action) {
       case "catalog":         res = await handleCatalog(supabase); break;
+      case "search":          res = await handleSearch(supabase, log, body, clientIp(req)); break;
+      case "resolve":         res = await handleResolve(supabase, log, body, clientIp(req)); break;
       case "request":         res = await handleRequest(supabase, log, body); break;
       case "confirm":         res = await handleConfirm(supabase, log, body); break;
       case "po_upload":       res = await handlePoUpload(supabase, log, body); break;
