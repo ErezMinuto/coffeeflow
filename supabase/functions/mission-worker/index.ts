@@ -21,6 +21,7 @@ import { createSupabase, insertTasks } from '../seo-agent/db.ts'
 import { updateIfOwned } from './ownership.ts'
 import { unpostedVisualLabel, visualReuseReason } from './visual_reuse.ts'
 import { stripVisualFields } from './ig_post_brief.ts'
+import { igVisualAspectProblem, renderedMediaType, resolvePostMediaType } from './ig_format.ts'
 import { isAdImageBrief } from '../_shared/ad_image_purpose.ts'
 import {
   callClaude,
@@ -145,18 +146,18 @@ const SHOT_LIBRARY_ENABLED = Deno.env.get('SHOT_LIBRARY_ENABLED') === 'true'
 
 // The caption on a parent visual's brief. Caption first: the mission writes the
 // caption with the visual, so the post that follows can reuse it verbatim.
-async function parentVisualBrief(
+async function parentVisual(
   supabase: ReturnType<typeof createSupabase>, parentId: string,
-): Promise<Record<string, unknown> | null> {
+): Promise<{ brief: Record<string, unknown> | null; result: Record<string, unknown> | null }> {
+  const obj = (v: unknown) => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null
   try {
     const { data, error } = await supabase
-      .from('seo_tasks').select('brief_data').eq('id', parentId).maybeSingle()
+      .from('seo_tasks').select('brief_data, result_data').eq('id', parentId).maybeSingle()
     if (error) throw new Error(error.message)
-    const bd = data?.brief_data
-    return bd && typeof bd === 'object' && !Array.isArray(bd) ? bd as Record<string, unknown> : null
+    return { brief: obj(data?.brief_data), result: obj(data?.result_data) }
   } catch (e: any) {
     console.warn(`[mission-worker] parent brief lookup failed: ${e?.message ?? e}`)
-    return null
+    return { brief: null, result: null }
   }
 }
 
@@ -431,8 +432,11 @@ serve(runLogged('mission-worker', async (req, log) => {
         .eq('task_type', 'instagram_post')
         .in('parent_task_id', doneVisualIds)
       for (const p of (posts ?? []) as Array<{ parent_task_id: string; created_at: string; brief_data: any }>) {
-        const mt = String(p.brief_data?.media_type ?? 'post')
-        postedVisuals.set(p.parent_task_id, `${mt} ${String(p.created_at).slice(0, 10)}`)
+        // No media_type publishes as a feed post (organic-worker-instagram's
+        // default), so say "feed_image", never a vague "post" the model can
+        // read as the story (2026-12-14).
+        const mt = String(p.brief_data?.media_type ?? 'feed_image')
+        postedVisuals.set(p.parent_task_id, `as ${mt === 'story' ? 'a STORY' : `a FEED post (${mt})`} ${String(p.created_at).slice(0, 10)}`)
       }
     }
 
@@ -756,6 +760,9 @@ serve(runLogged('mission-worker', async (req, log) => {
           newNotes.push('(did NOT queue the IG visual — pick brief_data.shot_type (+ shot_slots) from the SHOT MENU for the caption; free-form scenes are no longer rendered.)')
           continue
         }
+        // Story or feed is decided here, not by a worker's default (ig_format.ts).
+        const aspectProblem = igVisualAspectProblem(rawBrief)
+        if (aspectProblem) { newNotes.push(aspectProblem); continue }
         const picked = applyPlannedShot(rawBrief, { enabled: SHOT_LIBRARY_ENABLED })
         if (picked.note) newNotes.push(`(IG visual: ${picked.note}.)`)
         rawBrief = picked.brief
@@ -929,7 +936,8 @@ serve(runLogged('mission-worker', async (req, log) => {
         // post brings is replaced: on 2026-10-30 a story about manual
         // grinding shipped with a new, generic "cup of coffee" caption
         // written 20 minutes after the image.
-        const parentBrief = await parentVisualBrief(supabase, parent_task_id)
+        const parent = await parentVisual(supabase, parent_task_id)
+        const parentBrief = parent.brief
         const cap = parentBrief?.caption_he
         const fromVisual = typeof cap === 'string' && cap.trim() ? cap.trim() : null
         const own = typeof rawBrief.caption_he === 'string' ? rawBrief.caption_he.trim() : ''
@@ -945,6 +953,12 @@ serve(runLogged('mission-worker', async (req, log) => {
           for (const k of stripped.removed) delete rawBrief[k]
           newNotes.push(stripped.note)
         }
+        // The post takes its visual's format (2026-12-14: a story render went
+        // out as a feed post because the brief had no media_type). Set before
+        // the cadence caps below, which count by media_type.
+        const fmt = resolvePostMediaType(rawBrief.media_type, renderedMediaType(parent.brief, parent.result))
+        if (fmt.media_type) rawBrief.media_type = fmt.media_type
+        if (fmt.note) newNotes.push(fmt.note)
       }
       // Hard cadence caps at the authoritative point — the committed POST is exactly
       // what computeIgCadence counts. STORY: ≤IG_STORY_PER_DAY/day (stops the orphan-
@@ -1262,7 +1276,7 @@ function buildMissionSystemPrompt(inflight: number, isDailyIgCadence = false): s
 ⭐ THIS IS A STANDING IG CADENCE MISSION — special operating mode:
 - Your job is to keep Minuto's Instagram on cadence per the "IG CADENCE" block: ${IG_STORY_PER_DAY} story PER DAY plus ${IG_FEED_PER_WEEK_MIN}-${IG_FEED_PER_WEEK_MAX} feed posts PER WEEK. Feed posts are SPREAD across the week (at most ${IG_FEED_MAX_PER_DAY}/day) — do NOT post 3-4 feeds in one day. The story count resets at UTC midnight; the feed count resets at the start of each week (Sunday).
 - This mission NEVER completes. Do NOT call complete_mission — there is no "done"; it runs until the admin pauses it.
-- Each tick: do EXACTLY what "STILL NEEDED right now" lists — nothing more. If it says 0 story and no feed due, just note_progress and wait. Crucially: if no feed is due today, do NOT queue a feed (the weekly quota is on pace). Queue at most the next 1-2 sub-tasks, never a day/week at once.
+- Each tick: do EXACTLY what "STILL NEEDED right now" lists — nothing more. If STILL NEEDED lists 0 story and no feed, just note_progress and wait; if it lists 1 story, today's story is NOT done, whatever an earlier progress note says. ("Today so far: 0 story" means none was made yet — it is the reason to queue one, not a reason to wait.) Crucially: if no feed is due today, do NOT queue a feed (the weekly quota is on pace). Queue at most the next 1-2 sub-tasks, never a day/week at once.
 - A post is a TWO-STEP pipeline, CAPTION FIRST: decide the topic and write the Hebrew caption, then queue a visual_generation (brief.destination:"ig_post") carrying that caption_he plus a shot_type + shot_slots from the SHOT MENU that shows what the caption talks about (a bag shot with an exact product_name when featuring a coffee). WAIT for it to COMPLETE, then queue the instagram_post with parent_task_id = that visual's id and the matching media_type ("story" for the story, "feed_image"/"feed_carousel" for feed posts); it always publishes the caption_he written with the visual (copied automatically; never write a second caption). Set media_type:"story" on exactly the story.
 - CRITICAL — match the aspect to the format: the STORY's visual_generation MUST set aspect:"story" (9:16 full-bleed, 1080×1920). FEED posts use aspect:"feed_square" (1:1) for a single image or aspect:"feed_portrait" (4:5) for a carousel. A story rendered at feed_square/feed_portrait is WRONG — it must be aspect:"story". So: story → visual aspect:"story" + post media_type:"story"; feed → visual aspect:"feed_square"/"feed_portrait" + post media_type:"feed_image"/"feed_carousel".
 - STORY vs FEED are different formats with different rules. The daily STORY (aspect:"story") is usually a moment without a bag, and may be a bag story when its caption is about one Minuto coffee. Its SUBJECT is set by the STORY POLICY line in the IG CADENCE block below — that block is the single source of truth and may carry an active theme lock; follow it exactly rather than defaulting to any subject named here. A story without a bag does NOT feature a bean and is NOT subject to the "featured on Instagram" no-repeat list — so the story is NEVER blocked by recently-used beans. FEED posts and bag stories feature an exact coffee and must rotate to a bean not featured in the last ${IG_PRODUCT_REPEAT_DAYS} days. If you can't find an un-featured bean for a feed, that just means no feed is due — it never blocks the story.
