@@ -49,7 +49,7 @@ import { constantTimeEqual } from "../_shared/constant_time.ts";
 import { sendOwnerEmail } from "../_shared/email.ts";
 import { claudeBody, claudeHeaders, claudeText } from "../_shared/claude.ts";
 import {
-  catalogLines, cleanQuery, dedupeShop, keywordMatches, mergeResults, mflowList, orderFrequency, parseIds,
+  catalogLines, cleanQuery, dedupeShop, isAvailable, keywordMatches, mergeResults, mflowList, orderFrequency, parseIds,
   pickMflowMatch, SEARCH_SYSTEM, type ShopProduct, wooPrice,
 } from "./search.ts";
 import {
@@ -151,7 +151,10 @@ async function handleCatalog(supabase: Supa) {
   // The form adds these through resolve (fresh MFlow price), so they need a
   // woo_id and the search switch on.
   const searchOn = await searchEnabled(supabase);
-  const extras = !searchOn ? [] : all.filter((r) => r.featured === false && r.woo_id != null && orderable(r) && freq.has(r.product_id))
+  // Out of stock or hidden on the site → no quick pick. If the shop can't be
+  // read, skip quick picks rather than break the form.
+  const inShop = searchOn ? await loadShop(supabase).then((s) => s.ids, () => new Set<number>()) : new Set<number>();
+  const extras = !searchOn ? [] : all.filter((r) => r.featured === false && r.woo_id != null && inShop.has(r.woo_id) && orderable(r) && freq.has(r.product_id))
     .sort((a, b) => (freq.get(b.product_id) ?? 0) - (freq.get(a.product_id) ?? 0)).slice(0, 12);
   return json({
     ok: true,
@@ -180,13 +183,14 @@ async function loadShop(supabase: Supa) {
   const rows: ShopProduct[] = [];
   for (let from = 0; from < 10_000; from += 1000) {
     const { data, error } = await supabase.from("woo_products")
-      .select("woo_id,name,categories,sku,price,image_url,permalink").gte("synced_at", since)
+      .select("woo_id,name,categories,sku,price,image_url,permalink,stock_status,catalog_visibility").gte("synced_at", since)
       .order("woo_id").range(from, from + 999);
     if (error) throw new Error(`woo_products: ${error.message}`);
     rows.push(...(data ?? []));
     if (!data || data.length < 1000) break;
   }
-  const shop = dedupeShop(rows);
+  // In stock and visible only: the requester can't get what the shop can't sell.
+  const shop = dedupeShop(rows.filter(isAvailable));
   shopCache = { at: Date.now(), rows: shop, lines: catalogLines(shop), ids: new Set(shop.map((r) => r.woo_id)) };
   return shopCache;
 }

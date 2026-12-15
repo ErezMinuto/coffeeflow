@@ -13,6 +13,8 @@ export interface ShopProduct {
   price: string | null
   image_url: string | null
   permalink: string | null
+  stock_status?: string | null
+  catalog_visibility?: string | null
 }
 
 export const MAX_RESULTS = 12
@@ -21,6 +23,11 @@ export const MAX_QUERY = 120
 /** Collapse whitespace, cap the length. Empty when there is nothing to search. */
 export function cleanQuery(v: unknown): string {
   return typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, MAX_QUERY) : ''
+}
+
+/** Orderable on the website right now: in stock and not hidden from the shop. */
+export function isAvailable(r: Pick<ShopProduct, 'stock_status' | 'catalog_visibility'>): boolean {
+  return r?.stock_status === 'instock' && r?.catalog_visibility !== 'hidden'
 }
 
 /** One woo_id per product (woo_products can hold a row per user), sorted so the prompt is stable and cacheable. */
