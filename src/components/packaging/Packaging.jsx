@@ -14,7 +14,9 @@ const calcDeductions = (product, bags, origins, roastProfiles) => {
   const sizeKg = product.size / 1000;
   return (product.recipe || []).map(ing => {
     const kgPerBag = sizeKg * (ing.percentage / 100);
-    const kgNeeded = bags * kgPerBag;
+    // Round to whole grams: 39 × 0.33 is 12.870000000000001 in floating point,
+    // which would refuse a pack that uses exactly the 12.87 kg in stock.
+    const kgNeeded = Math.round(bags * kgPerBag * 1000) / 1000;
     if (ing.sourceType === 'profile' && ing.sourceId) {
       const profile = roastProfiles.find(p => p.id === ing.sourceId);
       return profile ? {
@@ -63,7 +65,7 @@ export default function Packaging() {
     const shortages = deductions.filter(d => (d.item.roasted_stock ?? 0) < d.kgNeeded);
     if (shortages.length > 0) {
       const msg = shortages.map(s =>
-        `${s.item.name}: יש ${(s.item.roasted_stock ?? 0).toFixed(1)} ק"ג, צריך ${s.kgNeeded.toFixed(2)} ק"ג`
+        `${s.item.name}: יש ${(s.item.roasted_stock ?? 0).toFixed(2)} ק"ג, צריך ${s.kgNeeded.toFixed(2)} ק"ג`
       ).join(' | ');
       // Stays until closed: it is the message that says what to roast next.
       showToast(`אין מספיק מלאי קלוי: ${msg}`, 'error', { duration: Infinity });
