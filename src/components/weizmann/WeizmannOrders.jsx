@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useUser } from '@clerk/clerk-react';
 import { toast } from 'sonner';
+import { MessageCircle } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { PageHeader, Card, Tag, Kpi } from '../shared/ui';
 import './weizmann.css';
@@ -29,6 +30,14 @@ async function call(action, body = {}) {
   let b = data;
   if (!b && error?.context?.json) { try { b = await error.context.json(); } catch { /* none */ } }
   throw new Error(b?.error || error?.message || 'שגיאה');
+}
+
+// Public order form link, sent to institute staff over WhatsApp.
+// wa.me with no number opens the share sheet, so the sender picks the contact.
+function shareFormOnWhatsApp() {
+  const link = `${window.location.origin}/weizmann`;
+  const text = `שלום, זה הקישור להזמנת קפה ממינוטו: ${link}`;
+  window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank', 'noopener,noreferrer');
 }
 
 function toBase64(file) {
@@ -201,6 +210,7 @@ export default function WeizmannOrders() {
         subtitle="הצעת מחיר וחשבונית מס מופקות ב־MFlow ללקוח מכון וייצמן למדע"
         actions={<>
           <button className="btn" onClick={refreshPrices}>רענון מחירים מ־MFlow</button>
+          <button className="btn" onClick={shareFormOnWhatsApp}><MessageCircle size={16} strokeWidth={1.7} aria-hidden="true" />שליחת קישור לטופס בוואטסאפ</button>
           <button className="btn btn-primary" disabled={uploading} onClick={() => fileRef.current?.click()}>{uploading ? 'קורא…' : 'העלאת הז״ר (PDF)'}</button>
           <input ref={fileRef} type="file" accept="application/pdf" multiple hidden onChange={upload} />
         </>}
