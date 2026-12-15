@@ -22,6 +22,7 @@ import { updateIfOwned } from './ownership.ts'
 import { unpostedVisualLabel, visualReuseReason } from './visual_reuse.ts'
 import { stripVisualFields } from './ig_post_brief.ts'
 import { igVisualAspectProblem, renderedMediaType, resolvePostMediaType } from './ig_format.ts'
+import { notesForToday, stampNote, storyAlertDue, utcDay, STORY_ALERT_HOUR_UTC } from './story_daily.ts'
 import { isAdImageBrief } from '../_shared/ad_image_purpose.ts'
 import {
   callClaude,
@@ -187,6 +188,37 @@ async function checkParentAlreadyPosted(
   }
 }
 
+// Today's story, committed by code: a finished story render from today with
+// no post gets its story post here, without waiting for the model to do it
+// (owner, 2026-12-15: a story every day; publishing it is the owner's call).
+// The post goes to review like any other. Same guards as the model's path:
+// one render one post, the caption written with the visual, media_type story.
+async function autoCommitStory(
+  supabase: ReturnType<typeof createSupabase>, missionId: string, visualId: string,
+): Promise<{ taskId: string | null; note: string }> {
+  try {
+    const reuse = await checkParentAlreadyPosted(supabase, visualId, new Set())
+    if (reuse) return { taskId: null, note: `(auto story: did not post visual ${visualId} — it ${reuse}.)` }
+    const parent = await parentVisual(supabase, visualId)
+    if (parent.result?.rejected_via_ui_at) return { taskId: null, note: `(auto story: did not post visual ${visualId} — the owner rejected it in the inbox.)` }
+    const caption = typeof parent.brief?.caption_he === 'string' ? parent.brief.caption_he.trim() : ''
+    if (!caption) return { taskId: null, note: `(auto story: did not post visual ${visualId} — it has no caption_he.)` }
+    const inserted = await insertTasks(supabase, [{
+      task_type:  'instagram_post',
+      brief_data: { caption_he: caption, media_type: 'story' } as NewSeoTask['brief_data'],
+      rationale:  `[mission ${missionId.slice(0, 8)}] today's story: the finished story render ${visualId}, committed automatically`,
+      parent_task_id: visualId,
+      orchestrator_run_id: crypto.randomUUID(),
+    }])
+    const id = inserted[0]?.id ?? null
+    return id
+      ? { taskId: id, note: `Queued today's story automatically: instagram_post ${id} (media_type story) for the finished story render ${visualId}. It is waiting for review; today's story is done.` }
+      : { taskId: null, note: `(auto story: insert for visual ${visualId} returned no id.)` }
+  } catch (e: any) {
+    return { taskId: null, note: `(auto story: failed for visual ${visualId}: ${e?.message ?? e})` }
+  }
+}
+
 // Completed IG-destined visuals created today that have NO instagram_post child
 // yet — a render that SUCCEEDED but was never committed into a post. This stranded
 // the 2026-06-23 story: a product-free story image rendered at 00:02, but the
@@ -201,12 +233,12 @@ async function fetchUncommittedIgVisuals(
   try {
     const { data: vis } = await supabase
       .from('seo_tasks')
-      .select('id, brief_data')
+      .select('id, brief_data, result_data')
       .eq('task_type', 'visual_generation')
       .eq('status', 'completed')
       .gte('created_at', sinceIso)
       .limit(50)
-    const igVis = ((vis ?? []) as Array<{ id: string; brief_data: Record<string, unknown> | null }>)
+    const igVis = ((vis ?? []) as Array<{ id: string; brief_data: Record<string, unknown> | null; result_data: Record<string, unknown> | null }>)
       .filter(v => String((v.brief_data as { destination?: unknown } | null)?.destination ?? '').toLowerCase() === 'ig_post')
       // A Meta ad image (brain chat, make_ad_image) has no post by design;
       // posting it to Instagram would publish an ad creative as a story.
@@ -226,7 +258,11 @@ async function fetchUncommittedIgVisuals(
       .filter(v => !committed.has(v.id))
       .map(v => ({
         id:          v.id,
-        aspect:      String((v.brief_data as { aspect?: unknown } | null)?.aspect ?? '').toLowerCase(),
+        // What was rendered, not what the brief said: a brief with no aspect
+        // renders as a story (ig_format.ts).
+        aspect:      renderedMediaType(v.brief_data, v.result_data) === 'story'
+          ? 'story'
+          : String((v.brief_data as { aspect?: unknown } | null)?.aspect ?? '').toLowerCase(),
         productName: ((v.brief_data as { product_name?: unknown } | null)?.product_name as string | null) ?? null,
       }))
   } catch (e: any) {
@@ -509,6 +545,7 @@ serve(runLogged('mission-worker', async (req, log) => {
   // and nothing is in-flight — otherwise this mission burns ~144 Claude
   // calls/day doing nothing.
   let igCadenceBlock = ''
+  const cadenceNotes: string[] = []   // notes from the cadence block, added to this step's
   let cadence: Awaited<ReturnType<typeof computeIgCadence>> | null = null
   let actionableOrphans: Awaited<ReturnType<typeof fetchUncommittedIgVisuals>> = []
   if (isDailyIgCadence) {
@@ -524,6 +561,48 @@ serve(runLogged('mission-worker', async (req, log) => {
     actionableOrphans = orphans.filter(v => v.aspect === 'story'
       ? c.storyRemainingToday > 0
       : c.feedsThisWeek < IG_FEED_PER_WEEK_MAX)
+    const now = new Date()
+    // A missing story is told to the owner once a day, in the afternoon.
+    const alertState = state as MissionState & { story_alert_day?: string }
+    if (storyAlertDue(c.storyRemainingToday, now, alertState.story_alert_day)) {
+      try {
+        await writeBriefing(supabase, {
+          subtype: 'health_alert',
+          title:   `⚠️ No Instagram story yet today (${utcDay(now)})`,
+          body:    `By ${STORY_ALERT_HOUR_UTC}:00 UTC no story post has been queued today. Story renders today: ${c.igStoryVisualsToday}, still rendering: ${c.igVisualsInFlight}, renders today ${c.igVisualsToday}/${IG_VISUAL_DAILY_CAP}. The cadence mission keeps trying; check its notes if none arrives.`,
+          context: { mission_id: mission.id, type: 'story_missing', day: utcDay(now) },
+        })
+        alertState.story_alert_day = utcDay(now)
+        await updateIfOwned(supabase, mission.id, workerId, { state: { ...alertState } })
+      } catch (e: any) {
+        console.warn(`[mission-worker] story-missing alert failed: ${e?.message ?? e}`)
+      }
+    }
+    // A finished story render with no post: post it now, no model call. Only
+    // the mission's own renders: a visual the admin chat made is posted by the chat.
+    const storyOrphan = c.storyRemainingToday > 0
+      ? actionableOrphans.find(v => v.aspect === 'story' && queuedIds.includes(v.id))
+      : undefined
+    if (storyOrphan) {
+      const auto = await autoCommitStory(supabase, mission.id, storyOrphan.id)
+      if (auto.taskId) {
+        await updateIfOwned(supabase, mission.id, workerId, {
+          state: {
+            ...alertState,
+            progress_notes:  [...(state.progress_notes ?? []), stampNote(auto.note, now)].slice(-50),
+            queued_task_ids: [...queuedIds, auto.taskId].slice(-100),
+          },
+          steps_taken:  mission.steps_taken + 1,
+          last_step_at: now.toISOString(),
+          updated_at:   now.toISOString(),
+          locked_until: null,
+          worker_id:    null,
+        })
+        console.log(`[mission-worker] ${workerId} auto-committed today's story ${auto.taskId} (visual ${storyOrphan.id})`)
+        return json({ processed: 1, worker_id: workerId, mission_id: mission.id, ok: true, auto_story: auto.taskId, queued_now: 1 })
+      }
+      cadenceNotes.push(auto.note)
+    }
     // Cheap idle short-circuit: skip the Claude call entirely when nothing is
     // in-flight AND either today's cadence is met OR the hard render cap is hit
     // (the latter stops the runaway when posts never commit — no amount of
@@ -652,7 +731,7 @@ serve(runLogged('mission-worker', async (req, log) => {
     igCadenceBlock +
     (isDailyIgCadence ? renderRecentScenesBlock(recentIgScenes) : '') +
     `STEP ${mission.steps_taken + 1} of max ${mission.max_steps}.\n\n` +
-    `PROGRESS NOTES SO FAR:\n${(state.progress_notes ?? []).slice(-12).map(n => `- ${n}`).join('\n') || '(none yet)'}\n\n` +
+    `PROGRESS NOTES SO FAR${isDailyIgCadence ? ' (today, UTC, only — the IG CADENCE counts above are the truth)' : ''}:\n${(isDailyIgCadence ? notesForToday(state.progress_notes ?? [], new Date()) : (state.progress_notes ?? [])).slice(-12).map(n => `- ${n}`).join('\n') || '(none yet)'}\n\n` +
     `SUB-TASKS YOU'VE QUEUED (${inflight} still in-flight):\n${subtaskSummary}\n\n` +
     `=== MINUTO COFFEE LINEUP (the ONLY products to feature — copy an EXACT name into products_to_mention; products_to_mention[0] becomes the article's banner hero bag. Never invent a name or feature anything not on this list) ===\n${catalogBlock}\n\n` +
     `=== SEARCH DEMAND — top GSC keywords, last 30d (what real people search; ground topic choices here) ===\n${gscBlock}\n\n` +
@@ -1075,6 +1154,12 @@ serve(runLogged('mission-worker', async (req, log) => {
   // The model's own reasoning leads this step's notes, ahead of the held-off
   // and error lines, so the owner's email opens with what it decided.
   if (res.text.trim()) newNotes.unshift(res.text.trim().slice(0, 400))
+  newNotes.push(...cadenceNotes)
+  // Cadence notes carry the UTC time, so tomorrow's step does not read them as today's.
+  if (isDailyIgCadence) {
+    const at = new Date()
+    newNotes.splice(0, newNotes.length, ...newNotes.map(n => stampNote(n, at)))
+  }
 
   // A standing daily cadence has no terminal "done" — never let it end itself,
   // whether via an over-eager complete_mission call or the step cap. It runs
