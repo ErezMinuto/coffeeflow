@@ -49,7 +49,7 @@ import { constantTimeEqual } from "../_shared/constant_time.ts";
 import { sendOwnerEmail } from "../_shared/email.ts";
 import { claudeBody, claudeHeaders, claudeText } from "../_shared/claude.ts";
 import {
-  catalogLines, cleanQuery, dedupeShop, keywordMatches, mergeResults, mflowList, orderFrequency, parseIds,
+  catalogLines, cleanQuery, dedupeShop, isAvailable, keywordMatches, mergeResults, mflowList, orderFrequency, parseIds,
   pickMflowMatch, SEARCH_SYSTEM, type ShopProduct, wooPrice,
 } from "./search.ts";
 import {
@@ -135,26 +135,32 @@ async function loadCatalog(supabase: Supa): Promise<CatalogRow[]> {
 }
 
 const orderable = (r: CatalogRow) => r.active && r.variations.some((v) => v.price_inc_tax > 0);
-const publicProduct = (r: CatalogRow & { image_url?: string | null }) => ({
+const publicProduct = (r: CatalogRow & { image_url?: string | null; woo_id?: number | null }) => ({
   product_id: r.product_id, name: r.name, variations: r.variations.filter((v) => v.price_inc_tax > 0),
   bulk_group: r.bulk_group ?? null, bulk_min_qty: r.bulk_min_qty ?? null, bulk_price: r.bulk_price != null ? Number(r.bulk_price) : null,
-  image_url: r.image_url ?? null,
+  image_url: r.image_url ?? null, woo_id: r.woo_id ?? null,
 });
 
 // ── public: catalog ─────────────────────────────────────────────────────────
 async function handleCatalog(supabase: Supa) {
-  const all = (await loadCatalog(supabase)) as Array<CatalogRow & { featured?: boolean; image_url?: string | null }>;
+  const all = (await loadCatalog(supabase)) as Array<CatalogRow & { featured?: boolean; image_url?: string | null; woo_id?: number | null }>;
   const rows = all.filter((r) => r.featured !== false && orderable(r));
   // Searched products someone already ordered, most often first: one tap next time.
   const { data: past } = await supabase.from("weizmann_orders").select("items").order("created_at", { ascending: false }).limit(300);
   const freq = orderFrequency(past ?? []);
-  const extras = all.filter((r) => r.featured === false && orderable(r) && freq.has(r.product_id))
+  // The form adds these through resolve (fresh MFlow price), so they need a
+  // woo_id and the search switch on.
+  const searchOn = await searchEnabled(supabase);
+  // Out of stock or hidden on the site → no quick pick. If the shop can't be
+  // read, skip quick picks rather than break the form.
+  const inShop = searchOn ? await loadShop(supabase).then((s) => s.ids, () => new Set<number>()) : new Set<number>();
+  const extras = !searchOn ? [] : all.filter((r) => r.featured === false && r.woo_id != null && inShop.has(r.woo_id) && orderable(r) && freq.has(r.product_id))
     .sort((a, b) => (freq.get(b.product_id) ?? 0) - (freq.get(a.product_id) ?? 0)).slice(0, 12);
   return json({
     ok: true,
     products: rows.map(publicProduct),
     extras: extras.map(publicProduct),
-    search_enabled: await searchEnabled(supabase),
+    search_enabled: searchOn,
   });
 }
 
@@ -177,13 +183,14 @@ async function loadShop(supabase: Supa) {
   const rows: ShopProduct[] = [];
   for (let from = 0; from < 10_000; from += 1000) {
     const { data, error } = await supabase.from("woo_products")
-      .select("woo_id,name,categories,sku,price,image_url,permalink").gte("synced_at", since)
+      .select("woo_id,name,categories,sku,price,image_url,permalink,stock_status,catalog_visibility").gte("synced_at", since)
       .order("woo_id").range(from, from + 999);
     if (error) throw new Error(`woo_products: ${error.message}`);
     rows.push(...(data ?? []));
     if (!data || data.length < 1000) break;
   }
-  const shop = dedupeShop(rows);
+  // In stock and visible only: the requester can't get what the shop can't sell.
+  const shop = dedupeShop(rows.filter(isAvailable));
   shopCache = { at: Date.now(), rows: shop, lines: catalogLines(shop), ids: new Set(shop.map((r) => r.woo_id)) };
   return shopCache;
 }
@@ -301,12 +308,14 @@ async function handleResolve(supabase: Supa, log: Logger, body: Record<string, u
   if (!(await allowSearchCall(supabase, ip, "resolve"))) return json({ ok: false, error: "rate_limited" }, 429);
   const productId = cached?.product_id ?? await findMflowProduct(wp);
   if (!productId) {
-    log.warn("resolve.no_mflow_match", "website product has no MFlow product", { woo_id: wooId, sku: wp.sku, name: wp.name });
     // Tell the team once a day per product, so the SKU can be fixed in MFlow or on the site.
+    // Counted BEFORE this call's own warning is logged: warn() writes at once, so
+    // counting after it would find this call's row and never send.
     const dayAgo = new Date(Date.now() - 86_400_000).toISOString();
-    const { count } = await supabase.from("system_logs").select("id", { count: "exact", head: true })
+    const { count, error: countErr } = await supabase.from("system_logs").select("id", { count: "exact", head: true })
       .eq("event", "resolve.no_mflow_match").gte("ts", dayAgo).contains("data", { woo_id: wooId });
-    if ((count ?? 0) === 0) {
+    log.warn("resolve.no_mflow_match", "website product has no MFlow product", { woo_id: wooId, sku: wp.sku, name: wp.name });
+    if (!countErr && (count ?? 0) === 0) {
       await sendOwnerEmail({
         to: PO_EMAIL, fromName: "CoffeeFlow",
         subject: `טופס ויצמן: מוצר מהאתר בלי התאמה ב־MFlow (${wp.name.slice(0, 60)})`,

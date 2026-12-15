@@ -1,6 +1,6 @@
 import { assertEquals } from "https://deno.land/std@0.168.0/testing/asserts.ts";
 import {
-  catalogLines, cleanQuery, dedupeShop, keywordMatches, mergeResults, mflowList, orderFrequency, parseIds,
+  catalogLines, cleanQuery, dedupeShop, isAvailable, keywordMatches, mergeResults, mflowList, orderFrequency, parseIds,
   pickMflowMatch, type ShopProduct, wooPrice,
 } from "./search.ts";
 
@@ -75,4 +75,14 @@ Deno.test("pickMflowMatch: unique SKU, else unique exact name, else null", () =>
   assertEquals(pickMflowMatch(list, null, "A"), 10);
   assertEquals(pickMflowMatch(list, null, "B"), null);
   assertEquals(pickMflowMatch(list, "999", "nope"), null);
+});
+
+Deno.test("isAvailable: in stock and not hidden only", () => {
+  assertEquals(isAvailable({ stock_status: "instock", catalog_visibility: "visible" }), true);
+  assertEquals(isAvailable({ stock_status: "instock", catalog_visibility: "search" }), true);
+  assertEquals(isAvailable({ stock_status: "instock", catalog_visibility: null }), true);
+  assertEquals(isAvailable({ stock_status: "outofstock", catalog_visibility: "visible" }), false);
+  assertEquals(isAvailable({ stock_status: "onbackorder", catalog_visibility: "visible" }), false);
+  assertEquals(isAvailable({ stock_status: "instock", catalog_visibility: "hidden" }), false);
+  assertEquals(isAvailable({ stock_status: null, catalog_visibility: "visible" }), false);
 });
