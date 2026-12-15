@@ -7,8 +7,8 @@
 // pins both directions: that a repeat is caught, and that one-offs and handled
 // refusals stay out of the fixer's queue.
 import {
-  chatLoopFindings, classifyCritique, edgeCrashFindings, isCrash, stackLocation, visualQaFindings,
-  type FailedVisualTask, type LogErrorLine, type LogRun,
+  chatLoopFindings, classifyCritique, edgeCrashFindings, isCrash, partialRunFindings, stackLocation, visualQaFindings,
+  type FailedVisualTask, type LogErrorLine, type LogPartialLine, type LogRun,
 } from './runtime_sentinel.ts';
 import { shouldFile } from './bug_signals.ts';
 
@@ -144,6 +144,36 @@ const hoursAgo = (h: number) => new Date(NOW - h * 3600 * 1000).toISOString();
   const slow = edgeCrashFindings([run('1', 'meta-sync', 'success', 1, 345_000)], [], NOW);
   check('a 345s success (over 85% of the 400s Pro wall clock) → timeout-risk WARN, no signal', slow.length === 1 && slow[0].category === 'edge_timeout_risk' && slow[0].severity === 'WARN' && !slow[0].signal, JSON.stringify(slow));
   check('a 144s success is fine on Pro', edgeCrashFindings([run('1', 'seo-worker-visual', 'success', 1, 143_657)], [], NOW).length === 0);
+}
+
+// ── partial runs ────────────────────────────────────────────────────────────
+{
+  const run = (id: string, fn: string, status: string, h = 1): LogRun =>
+    ({ run_id: id, fn, started_at: hoursAgo(h), duration_ms: 500, status });
+  const line = (id: string, event: string, message: string, level = 'error'): LogPartialLine =>
+    ({ run_id: id, level, event, message });
+
+  // forms-submit: a sign-up that did not reach Resend (real event names).
+  const forms = partialRunFindings(
+    [run('f1', 'forms-submit', 'partial')],
+    [line('f1', 'resend.resubscribe_failed', 'Resend re-subscribe failed for dana@example.co.il: Resend contact PATCH 503: down'),
+     line('f1', 'run.finish', 'run partial in 2s', 'warn')], NOW);
+  check('one partial run → one WARN, no signal', forms.length === 1 && forms[0].severity === 'WARN' && forms[0].category === 'edge_partial' && !forms[0].signal, JSON.stringify(forms));
+  check('…naming the failed step', !!forms[0]?.message.includes('resend.resubscribe_failed'));
+  check('…with the address masked', !forms[0]?.message.includes('dana@example.co.il') && !!forms[0]?.message.includes('[email]'), forms[0]?.message);
+  check('…and a logs.sh pointer', !!forms[0]?.message.includes('./scripts/logs.sh run f1'));
+  check('…without the run.finish line', !forms[0]?.message.includes('run partial in'));
+
+  // industry-intelligence-sync: the same feed failing in three runs (real shape, Nov–Dec 2026).
+  const feeds = partialRunFindings(
+    ['a', 'b', 'c'].map(id => run(id, 'industry-intelligence-sync', 'partial')),
+    ['a', 'b', 'c'].map(id => line(id, 'source.fail', 'Perfect Daily Grind failed')), NOW);
+  check('three partial runs of one fn → one WARN with a count', feeds.length === 1 && feeds[0].message.includes('3 run(s)') && feeds[0].message.includes('(×3)'), JSON.stringify(feeds));
+
+  check('two fns → two WARNs', partialRunFindings([run('1', 'a', 'partial'), run('2', 'b', 'partial')], [], NOW).length === 2);
+  check('a partial run older than 24h is ignored', partialRunFindings([run('1', 'forms-submit', 'partial', 30)], [], NOW).length === 0);
+  check('success / error / incomplete runs are not partial',
+    partialRunFindings([run('1', 'x', 'success'), run('2', 'x', 'error'), run('3', 'x', 'incomplete', 2)], [], NOW).length === 0);
 }
 
 // ── signal dedupe ───────────────────────────────────────────────────────────

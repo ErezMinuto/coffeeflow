@@ -43,6 +43,7 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.116.0'
 import { pushToResendAudience } from './resend_audience.ts'
+import { createLogger } from '../_shared/logger.ts'
 
 const SUPA_URL  = Deno.env.get('SUPABASE_URL')!
 const SUPA_KEY  = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
@@ -409,6 +410,13 @@ serve(async (req) => {
 
   const logId = logRow?.id
 
+  // system_logs run for this submission. Mailing-list failures are logged as
+  // errors here so `./scripts/logs.sh errors` shows them; a console line alone
+  // ages out and nobody reads it.
+  const log = createLogger('forms-submit')
+  // Mailing-list problems, stored in form_submissions.error_msg too.
+  const listErrors: string[] = []
+
   const result = {
     ok: true,
     type: payload.type,
@@ -416,6 +424,8 @@ serve(async (req) => {
     ack_sent: false,
     welcome_sent: false,
     added_to_list: false,
+    resend_synced: false,
+    run_id: log.runId,
   }
 
   try {
@@ -462,7 +472,10 @@ serve(async (req) => {
         )
         result.added_to_list = true
       } catch (e: any) {
-        console.warn(`[forms-submit] add-to-list failed: ${e.message}`)
+        listErrors.push(`marketing_contacts: ${e.message}`)
+        log.error('list.add_failed', `marketing_contacts upsert failed for ${payload.email}`, {
+          email: payload.email, form_type: payload.type, form_submission_id: logId ?? null,
+        }, e)
       }
       // Failure is non-fatal: marketing_contacts is the source of truth and
       // a later sync-resend-contacts run reconciles. An existing contact is
@@ -472,8 +485,24 @@ serve(async (req) => {
         apiKey: RESEND_KEY,
         audienceId: RESEND_AUDIENCE_ID,
       })
-      if (!r.ok) console.warn(`[forms-submit] Resend audience push failed: ${r.error}`)
-      else if (r.resubscribed) console.log(`[forms-submit] re-subscribed existing Resend contact ${payload.email}`)
+      if (r.ok) {
+        result.resend_synced = true
+        if (r.resubscribed) log.info('resend.resubscribed', `re-subscribed existing Resend contact ${payload.email}`, {
+          email: payload.email, patch_attempts: r.patchAttempts ?? 1,
+        })
+      } else {
+        // A failed PATCH leaves the contact unsubscribed in Resend, so the next
+        // sync-resend-contacts opts them out again. A failed POST leaves a new
+        // contact out of Resend, and the sync deletes contacts Resend lacks.
+        // Either way the sign-up is lost unless someone fixes it in Resend.
+        const event = r.step === 'patch' ? 'resend.resubscribe_failed' : 'resend.push_failed'
+        listErrors.push(`resend ${r.step ?? 'post'}: ${r.error}`)
+        log.error(event, `Resend ${r.step === 'patch' ? 're-subscribe' : 'audience push'} failed for ${payload.email}: ${r.error}`, {
+          email: payload.email, form_type: payload.type, step: r.step ?? 'post',
+          patch_attempts: r.patchAttempts ?? null, form_submission_id: logId ?? null,
+          fix: 'set the contact to subscribed in Resend (Audience → contact), or the next sync opts it out / deletes it',
+        })
+      }
     }
 
     // 4. Welcome email (newsletter + callback)
@@ -491,17 +520,25 @@ serve(async (req) => {
         forward_sent: result.forward_sent,
         ack_sent: result.ack_sent,
         added_to_list: result.added_to_list,
+        error_msg: listErrors.length ? listErrors.join(' | ').slice(0, 1000) : null,
       }).eq('id', logId)
     }
+    await log.finish(listErrors.length ? 'partial' : 'success', {
+      type: payload.type, form_submission_id: logId ?? null,
+      added_to_list: result.added_to_list, resend_synced: result.resend_synced,
+      forward_sent: result.forward_sent, ack_sent: result.ack_sent, welcome_sent: result.welcome_sent,
+    })
   } catch (e: any) {
     console.error(`[forms-submit] processing error: ${e.message}`)
+    log.error('run.throw', 'form processing threw', { type: payload.type, form_submission_id: logId ?? null }, e)
+    await log.finish('error', { type: payload.type, form_submission_id: logId ?? null })
     if (logId) {
       await supabase.from('form_submissions').update({
         status: 'failed',
         error_msg: e.message,
       }).eq('id', logId)
     }
-    return new Response(JSON.stringify({ ok: false, error: 'Internal error processing form' }), {
+    return new Response(JSON.stringify({ ok: false, error: 'Internal error processing form', run_id: log.runId }), {
       status: 500, headers: { ...CORS, 'Content-Type': 'application/json' }
     })
   }
