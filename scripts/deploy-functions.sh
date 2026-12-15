@@ -6,7 +6,6 @@
 #   ./scripts/deploy-functions.sh --shared                    # everything that bundles
 #                                                             # _shared/claude.ts or seo-agent/
 #   ./scripts/deploy-functions.sh --all                       # every function
-#   PROJECT_REF=emnijrlfiuwbddjahkzn ./scripts/deploy-functions.sh ...   # dev instead
 #
 # Why a script: deploys used to be hand-typed loops, which (a) forgot
 # --no-verify-jwt on the bot/webhook functions, and (b) ran from outside the repo

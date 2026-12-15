@@ -96,7 +96,7 @@ The same PDF sent twice is stored once (sha-256), so re-runs are harmless.
 
 ## Going live (in order)
 
-1. Apply the migration (dev first, then prod).
+1. Apply the migration to prod with Actions → Apply database migration (there is no dev project).
 2. Merge → CI deploys `weizmann-orders`.
 3. On `/weizmann-orders` click "רענון מחירים מ־MFlow" and check the prices against MFlow.
 4. One real test order end to end, with Erez watching, before sharing `/weizmann` with the institute.

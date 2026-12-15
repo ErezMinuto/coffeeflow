@@ -1,9 +1,10 @@
 name: Apply database migration
 
-# Applies one file from supabase/migrations to the dev or prod database through
+# Applies one file from supabase/migrations to the production database through
 # the Supabase Management API, using the edge-deploy environment token.
 #
-# Project rule (CLAUDE.md): apply to DEV first, check it, then PROD.
+# There is no dev project (deleted). For a migration that changes existing data,
+# rehearse it first; see "Supabase Projects" in CLAUDE.md.
 #
 # Optionally runs scripts/ci/metrics_checks.sql afterwards. That file returns
 # ratios and yes/no only: this repo is public, so run logs are public, and no
@@ -17,10 +18,10 @@ on:
         required: true
         type: string
       target:
-        description: 'dev or prod'
+        description: 'Only prod exists (the dev project was deleted)'
         required: true
         type: choice
-        options: [dev, prod]
+        options: [prod]
       checks:
         description: 'Run the metrics-layer checks afterwards'
         required: false
@@ -54,7 +55,7 @@ jobs:
       - name: Diagnose (durations and row counts only)
         if: inputs.diagnose_only
         run: |
-          case "$TARGET" in prod) REF=ytydgldyeygpzmlxvpvb ;; dev) REF=emnijrlfiuwbddjahkzn ;; esac
+          case "$TARGET" in prod) REF=ytydgldyeygpzmlxvpvb ;; *) echo "::error::target must be prod"; exit 1 ;; esac
           bash scripts/ci/metrics_diagnose.sh "$REF" | tee diag.txt
           echo "::notice title=Diagnose $TARGET::$(sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g' diag.txt)"
 
@@ -67,8 +68,7 @@ jobs:
           [ -f "$path" ] || { echo "::error::No such migration: $path"; exit 1; }
           case "$TARGET" in
             prod) REF=ytydgldyeygpzmlxvpvb ;;
-            dev)  REF=emnijrlfiuwbddjahkzn ;;
-            *) echo "::error::target must be dev or prod"; exit 1 ;;
+            *) echo "::error::target must be prod"; exit 1 ;;
           esac
           echo "REF=$REF" >> "$GITHUB_ENV"
           # Connectivity first, so "cannot reach the database" is never mistaken
