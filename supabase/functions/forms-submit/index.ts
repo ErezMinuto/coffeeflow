@@ -185,7 +185,7 @@ ${contentRows}
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:560px;">
     <tr><td align="center" style="padding:24px 32px ${footerNote ? '8px' : '24px'}; font-family:${EMAIL_FONT}; font-size:13px; line-height:1.8; color:#555555;">
       מינוטו קפה בע״מ · בית קלייה ספשלטי · אחד העם 22, רחובות<br>
-      <a href="tel:+972544490486" style="color:#555555;">054-4490486</a> · <a href="mailto:info@minuto.co.il" style="color:#555555;">info@minuto.co.il</a> · <a href="https://www.minuto.co.il" style="color:#555555;">minuto.co.il</a> · <a href="https://www.instagram.com/minuto_coffee/" style="color:#555555;">Instagram</a>
+      <a href="tel:+972544490486" style="color:#555555;">054-4490486</a> · <a href="mailto:info@minuto.co.il" style="color:#555555;">info@minuto.co.il</a> · <a href="https://www.minuto.co.il" style="color:#555555;">minuto.co.il</a> · <a href="https://www.instagram.com/minuto_cafe/" style="color:#555555;">Instagram</a>
     </td></tr>${footerNote ? `
     <tr><td align="center" style="padding:4px 32px 24px; font-family:${EMAIL_FONT}; font-size:12px; line-height:1.8; color:#666666;">
       ${footerNote}
