@@ -44,16 +44,20 @@ All AI assistants working on this project MUST follow the rules below.
 | **Production** | `ytydgldyeygpzmlxvpvb` | `https://ytydgldyeygpzmlxvpvb.supabase.co` |
 
 There is **no dev Supabase project**. The old dev project (`emnijrlfiuwbddjahkzn`) is gone:
-production is the only Supabase project on the account (checked 2026-11-23). Some files still mention it (the `dev`
-target in `.github/workflows/apply-migration.yml`, `.env.local.example`, the comment at the top
-of `scripts/deploy-functions.sh`, `scripts/setup-dev-db.sh`). Those dev-only parts no longer work; the
-workflow itself still works and is how migrations reach production (`target: prod`).
+production is the only Supabase project on the account (checked 2026-11-23, confirmed by the owner
+2026-12-15). Do not plan, offer or wait for a dev step. Migrations reach production through
+Actions → Apply database migration (`target: prod`, the only target).
 
 > **Rule for AI assistants**: Deploy to prod only when explicitly asked. Every database and edge
 > function change lands on production, so make it safe there instead of "testing on dev first":
 > - **Migrations are additive only** — new tables, columns, functions, policies. Never drop,
 >   rename or rewrite existing objects or data without the developer's explicit OK. Apply only
 >   after the PR is reviewed, via Actions → Apply database migration (`target: prod`).
+> - **A migration that changes existing rows** (an `UPDATE`, a backfill), once the developer
+>   has OK'd it: (1) save the affected rows, (2) rehearse the exact SQL on prod inside
+>   `BEGIN; … ; SELECT <check>; ROLLBACK;` through the Management API query endpoint,
+>   (3) apply it with the workflow, (4) compare the rows with the saved copy: only the
+>   intended change may differ. Make the SQL safe to run twice.
 > - **New behaviour starts dry-run.** It reports what it would change without writing; then it
 >   is tried on a single test item (a draft post, a hidden product); then switched on with a
 >   setting (e.g. in `ops_profile`) that can turn it off at once.
