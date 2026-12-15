@@ -101,3 +101,24 @@ The same PDF sent twice is stored once (sha-256), so re-runs are harmless.
 3. On `/weizmann-orders` click "רענון מחירים מ־MFlow" and check the prices against MFlow.
 4. One real test order end to end, with Erez watching, before sharing `/weizmann` with the institute.
 5. Set `WEIZMANN_PO_INGEST_SECRET` and install the Gmail script.
+
+## Shop search (AI) on the order form
+
+Below the fixed list, the form has a search box over every website product
+(`woo_products` rows the daily sync saw in the last 3 days). Requesters write
+what they need in their own words; Claude (`_shared/claude.ts` model, effort
+low) picks matches from a compact catalog block that is prompt-cached, and a
+plain keyword/barcode match runs next to it.
+
+- **Add**: `resolve {woo_id}` maps the website product to its MFlow product
+  (SKU via `/products/ids`, else MFlow search by SKU or exact name), reads its
+  price/variations, and caches it in `weizmann_catalog` with `featured=false`.
+  From there the order, quote and invoice work like any featured product.
+  A cached row is reused for 3 days, then re-read on the next add.
+- **Quick picks**: searched products already ordered show as one-tap buttons.
+- **Rate limit**: 40 search/resolve calls per IP per 10 minutes, 800 per hour
+  in total (`weizmann_search_hits`, hashed IP only).
+- **Off switch**: `ops_profile` key `weizmann_ai_search` → `{"enabled": false}`
+  hides the box and refuses both actions within a minute.
+- `refresh_catalog` now refreshes the featured list only.
+- A product with no MFlow match logs `resolve.no_mflow_match` in `system_logs`.

@@ -40,7 +40,7 @@
 .wz-row2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .wz-row3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 @media (max-width: 520px) { .wz-row2 { grid-template-columns: minmax(0, 1fr); } }
-.wz-hp { position: absolute; left: -10000px; width: 1px; height: 1px; opacity: 0; }
+.wz-panel .wz-hp { position: absolute; width: 1px; min-width: 0; height: 1px; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); opacity: 0; }
 .wz-field-err { color: var(--danger); font-size: 13px; margin-top: 3px; }
 .wz-err { color: var(--danger); margin: 0; }
 .wz-ok { color: var(--ok); font-weight: 600; margin: 0; }
@@ -106,3 +106,26 @@
 .wz-prod-name s { color: var(--faint); }
 .wz-send { display: grid; gap: 4px; justify-items: start; margin-top: 6px; white-space: normal; max-width: 220px; }
 .wz-send .meta { font-size: 12px; color: var(--muted); }
+
+/* shop search on the public form */
+.wz-picks { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.wz-picks-label { font-size: 13px; color: var(--muted); }
+.wz-pick, .wz-add {
+  border: 1px solid var(--line-strong); border-radius: var(--radius-sm); background: var(--surface);
+  color: var(--ink); font: inherit; font-size: 13px; padding: 6px 10px; cursor: pointer; min-height: 36px;
+}
+.wz-pick:focus-visible, .wz-add:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.wz-add:disabled { opacity: .6; cursor: default; }
+@media (hover: hover) and (pointer: fine) {
+  .wz-pick:hover, .wz-add:hover { background: var(--sunken); }
+}
+.wz-results { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.wz-result {
+  display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 10px; align-items: center;
+  border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 8px 10px;
+}
+.wz-result img, .wz-result-img { width: 44px; height: 44px; object-fit: contain; border-radius: 6px; background: var(--surface-2); }
+.wz-result-name { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; min-width: 0; font-size: 14px; }
+.wz-result-name b { font-weight: 500; }
+.wz-result-name span { color: var(--muted); font-variant-numeric: tabular-nums; }
+.wz-added { font-size: 13px; color: var(--ok); padding: 6px 4px; }
