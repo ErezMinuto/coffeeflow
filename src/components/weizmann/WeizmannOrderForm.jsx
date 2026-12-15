@@ -174,7 +174,7 @@ export default function WeizmannOrderForm() {
       setSearching(false);
       if (r.ok) { setResults(r.results); setSearchError(''); }
       else { setResults(null); setSearchError(r.error === 'rate_limited' ? ADD_ERRORS.rate_limited : 'החיפוש לא הצליח. אפשר לנסות שוב.'); }
-    }, 700);
+    }, 900);
     return () => clearTimeout(t);
   }, [q]);
 

@@ -209,7 +209,7 @@ async function allowSearchCall(supabase: Supa, ip: string, kind: "search" | "res
 async function aiPick(lines: string, query: string, known: Set<number>, log: Logger): Promise<number[]> {
   if (!ANTHROPIC_KEY) return [];
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), 25_000);
+  const timer = setTimeout(() => ctl.abort(), 12_000);   // past this, the keyword matches alone are returned
   try {
     const res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST", headers: claudeHeaders(ANTHROPIC_KEY), signal: ctl.signal,
