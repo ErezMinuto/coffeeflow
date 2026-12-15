@@ -208,7 +208,9 @@ export default function WeizmannOrderForm() {
 
   // Put a product in the order (quantity at least 1), from a quick pick or a search result.
   function addProduct(p) {
-    if (!allProducts.some((x) => x.product_id === p.product_id)) setAdded((a) => [...a, p]);
+    // Checked inside the updater, so a double tap can't add the same product twice.
+    const isFixed = (products || []).some((x) => x.product_id === p.product_id);
+    if (!isFixed) setAdded((a) => (a.some((x) => x.product_id === p.product_id) ? a : [...a, p]));
     setLines((ls) => ({
       ...ls,
       [p.product_id]: { variation_id: ls[p.product_id]?.variation_id ?? p.variations[0]?.variation_id ?? null, qty: Math.max(1, ls[p.product_id]?.qty || 0) },
@@ -338,8 +340,10 @@ export default function WeizmannOrderForm() {
                 {picks.length > 0 && (
                   <div className="wz-picks">
                     <span className="wz-picks-label">הוזמנו בעבר:</span>
+                    {/* Through resolve, like a search result, so the price is re-read from MFlow when it is old. */}
                     {picks.map((p) => (
-                      <button key={p.product_id} type="button" className="wz-pick" onClick={() => addProduct(p)}>+ {p.name}</button>
+                      <button key={p.product_id} type="button" className="wz-pick" disabled={adding === p.woo_id}
+                        onClick={() => addFromSearch(p)}>{adding === p.woo_id ? 'מוסיף…' : `+ ${p.name}`}</button>
                     ))}
                   </div>
                 )}

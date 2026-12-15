@@ -115,7 +115,7 @@ plain keyword/barcode match runs next to it.
   price/variations, and caches it in `weizmann_catalog` with `featured=false`.
   From there the order, quote and invoice work like any featured product.
   A cached row is reused for 3 days, then re-read on the next add.
-- **Quick picks**: searched products already ordered show as one-tap buttons.
+- **Quick picks**: searched products already ordered show as one-tap buttons. A tap goes through `resolve` like a search result, so a price older than 3 days is re-read from MFlow first (`refresh_catalog` covers only the featured list). Hidden when search is off.
 - **Rate limit**: 40 search/resolve calls per IP per 10 minutes, 800 per hour
   in total (`weizmann_search_hits`, hashed IP only).
 - **Off switch**: `ops_profile` key `weizmann_ai_search` → `{"enabled": false}`
