@@ -281,3 +281,41 @@ export function matchPo(po: PoFields, open: OpenOrder[]): PoMatch {
   const ok = !!pick && !!po.po_number
   return { order_id: ok ? pick!.id : null, candidates: (named.length ? named : sameTotal).map(o => o.id), notes: ok ? [] : notes }
 }
+
+// ── stock ──────────────────────────────────────────────────────────────────
+// MFlow refuses a quotation whose quantity is above stock for a product that
+// manages stock, even with skip_inventory_update. These read its answers.
+
+/** true / false when MFlow's product view says; null when the field is absent. */
+export function stockManaged(p: Record<string, any> | null | undefined): boolean | null {
+  for (const k of ['enable_stock', 'manage_stock']) {
+    const v = p?.[k]
+    if (v === true || v === 1 || v === '1') return true
+    if (v === false || v === 0 || v === '0') return false
+  }
+  return null
+}
+
+/** Quantity at a location from GET /products/{id}/stock/list; null when not reported. */
+export function stockAt(body: Record<string, any> | null | undefined, locationId: number, variationId: number | null): number | null {
+  const d = body?.data?.data ?? body?.data ?? {}
+  const stocks = variationId != null
+    ? (Array.isArray(d.variations) ? d.variations : []).find((v: any) => Number(v?.variation_id ?? v?.id) === variationId)?.stocks
+    : d.stocks
+  if (!Array.isArray(stocks)) return null
+  const s = stocks.find((x: any) => Number(x?.location_id) === locationId)
+  const q = Number(s?.quantity)
+  return s && Number.isFinite(q) ? Math.max(0, Math.floor(q)) : null
+}
+
+export interface Shortfall { product_id: number; variation_id: number | null; available: number }
+/** Lines asking for more than is available. Unknown stock (null) never blocks. */
+export function shortfalls(items: Pick<OrderItem, 'product_id' | 'variation_id' | 'qty'>[], available: Map<string, number | null>): Shortfall[] {
+  const out: Shortfall[] = []
+  for (const i of items) {
+    const a = available.get(stockKey(i.product_id, i.variation_id))
+    if (a != null && i.qty > a) out.push({ product_id: i.product_id, variation_id: i.variation_id, available: a })
+  }
+  return out
+}
+export const stockKey = (productId: number, variationId: number | null) => `${productId}:${variationId ?? ''}`

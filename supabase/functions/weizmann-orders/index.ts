@@ -53,7 +53,8 @@ import {
   pickMflowMatch, SEARCH_SYSTEM, type ShopProduct, wooPrice,
 } from "./search.ts";
 import {
-  type CatalogRow, convertBody, findDoc, matchPo, matchPoForOrder, normalisePoNumber, quoteBody, sellNotes, validateRequest,
+  type CatalogRow, convertBody, findDoc, LOCATION_ID, matchPo, matchPoForOrder, normalisePoNumber, type OrderItem, quoteBody, sellNotes,
+  type Shortfall, shortfalls, stockAt, stockKey, stockManaged, validateRequest,
 } from "./logic.ts";
 
 const SUPA_URL      = Deno.env.get("SUPABASE_URL") ?? "";
@@ -345,8 +346,39 @@ async function handleResolve(supabase: Supa, log: Logger, body: Record<string, u
   return orderable(row) ? json({ ok: true, product: publicProduct(row) }) : json({ ok: false, error: "not_sellable" }, 409);
 }
 
+// ── stock: MFlow won't quote above stock, so check before the order is stored ──
+// Whether a product manages stock rarely changes: cached 15 min per isolate.
+const stockFlagCache = new Map<number, { at: number; managed: boolean | null }>();
+async function managesStock(log: Logger, productId: number): Promise<boolean | null> {
+  const hit = stockFlagCache.get(productId);
+  if (hit && Date.now() - hit.at < 15 * 60_000) return hit.managed;
+  const r = await mflow(`/api/v3/products/view/${productId}`);
+  const p = r.data?.data?.product ?? r.data?.data;
+  if (!r.ok || !p) return null;   // not cached: try again next time
+  const managed = stockManaged(p);
+  if (managed === null) log.warn("stock.flag_unknown", "MFlow product view has no stock flag", { product_id: productId, keys: Object.keys(p).slice(0, 80) });
+  stockFlagCache.set(productId, { at: Date.now(), managed });
+  return managed;
+}
+
+/** Lines above MFlow stock. Anything MFlow can't answer is let through: the quote step stays the last check. */
+async function stockShortfalls(log: Logger, items: OrderItem[]): Promise<Shortfall[]> {
+  const available = new Map<string, number | null>();
+  for (const i of items) {
+    const key = stockKey(i.product_id, i.variation_id);
+    if (available.has(key)) continue;
+    if ((await managesStock(log, i.product_id)) !== true) { available.set(key, null); continue; }
+    const qs = `location_id=${LOCATION_ID}${i.variation_id != null ? `&variation_id=${i.variation_id}` : ""}`;
+    const r = await mflow(`/api/v3/products/${i.product_id}/stock/list?${qs}`);
+    const a = r.ok ? stockAt(r.data, LOCATION_ID, i.variation_id) : null;
+    if (a === null) log.warn("stock.unreadable", "MFlow stock not read; not blocking", { product_id: i.product_id, variation_id: i.variation_id, status: r.status });
+    available.set(key, a);
+  }
+  return shortfalls(items, available);
+}
+
 // ── public: request ─────────────────────────────────────────────────────────
-async function handleRequest(supabase: Supa, log: Logger, body: Record<string, unknown>) {
+async function handleRequest(supabase: Supa, log: Logger, body: Record<string, unknown>, ip: string) {
   if (typeof body.website === "string" && body.website.trim()) {   // honeypot: bots fill every field
     log.warn("request.honeypot", "honeypot filled; dropped");
     return json({ ok: true });
@@ -364,6 +396,15 @@ async function handleRequest(supabase: Supa, log: Logger, body: Record<string, u
   if ((mine ?? 0) >= 5 || (all ?? 0) >= 60) {
     log.warn("request.rate_limited", "too many requests", { mine, all });
     return json({ ok: false, error: "rate_limited" }, 429);
+  }
+
+  // A request turned away for stock stores no order, so the counts above never
+  // see it: the per-IP limit bounds the MFlow calls a loop of them could make.
+  if (!(await allowSearchCall(supabase, ip, "resolve"))) return json({ ok: false, error: "rate_limited" }, 429);
+  const short = await stockShortfalls(log, o.items);
+  if (short.length) {
+    log.info("request.stock_short", "asked for more than MFlow has", { short });
+    return json({ ok: false, error: "stock", stock: short }, 409);
   }
 
   const token = randomToken();
@@ -740,7 +781,7 @@ serve(async (req) => {
       case "catalog":         res = await handleCatalog(supabase); break;
       case "search":          res = await handleSearch(supabase, log, body, clientIp(req)); break;
       case "resolve":         res = await handleResolve(supabase, log, body, clientIp(req)); break;
-      case "request":         res = await handleRequest(supabase, log, body); break;
+      case "request":         res = await handleRequest(supabase, log, body, clientIp(req)); break;
       case "confirm":         res = await handleConfirm(supabase, log, body); break;
       case "po_upload":       res = await handlePoUpload(supabase, log, body); break;
       case "po_ingest":       res = await handlePoIngest(supabase, log, body, viaScript ? "email" : "upload"); break;

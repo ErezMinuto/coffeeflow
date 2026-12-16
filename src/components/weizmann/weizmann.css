@@ -64,6 +64,8 @@
   background: var(--surface); color: var(--ink); font-size: 18px; cursor: pointer;
 }
 .wz-qty span { min-width: 28px; text-align: center; font-variant-numeric: tabular-nums; font-weight: 600; }
+.wz-qty button:disabled { opacity: .4; cursor: not-allowed; }
+.wz-stock-note { grid-column: 1 / -1; color: var(--danger); font-size: 13px; }
 
 .wz-total { display: grid; gap: 4px; border-top: 1px solid var(--line); padding-top: 12px; font-variant-numeric: tabular-nums; }
 .wz-total > div { display: flex; justify-content: space-between; color: var(--muted); }

@@ -139,6 +139,8 @@ export default function WeizmannOrderForm() {
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState(false);
   const [serverError, setServerError] = useState('');
+  // What MFlow has in stock, learned when a send was turned away: "product:variation" → units.
+  const [stockLimits, setStockLimits] = useState({});
   // Shop search: products added beyond the fixed list, quick picks, results.
   const [added, setAdded] = useState([]);
   const [extras, setExtras] = useState([]);
@@ -205,7 +207,12 @@ export default function WeizmannOrderForm() {
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
   const setLine = (id, patch) => setLines((ls) => ({ ...ls, [id]: { ...ls[id], ...patch } }));
   // From the latest state, so fast repeated clicks are all counted.
-  const bump = (id, delta) => setLines((ls) => ({ ...ls, [id]: { ...ls[id], qty: Math.min(100, Math.max(0, (ls[id]?.qty || 0) + delta)) } }));
+  const stockKey = (id, vid) => `${id}:${vid ?? ''}`;
+  const bump = (id, delta) => setLines((ls) => {
+    const limit = stockLimits[stockKey(id, ls[id]?.variation_id)];
+    const max = limit != null ? Math.min(100, limit) : 100;
+    return { ...ls, [id]: { ...ls[id], qty: Math.min(max, Math.max(0, (ls[id]?.qty || 0) + delta)) } };
+  });
 
   // Put a product in the order (quantity at least 1), from a quick pick or a search result.
   function addProduct(p) {
@@ -250,6 +257,20 @@ export default function WeizmannOrderForm() {
     let body = data;
     if (!body && error?.context?.json) { try { body = await error.context.json(); } catch { /* keep null */ } }
     if (body?.fields) setErrors(body.fields);
+    else if (body?.error === 'stock' && Array.isArray(body.stock)) {
+      // Lower each short line to what is in stock, and say so next to it.
+      const limits = Object.fromEntries(body.stock.map((s) => [stockKey(s.product_id, s.variation_id), s.available]));
+      setStockLimits((m) => ({ ...m, ...limits }));
+      setLines((ls) => {
+        const next = { ...ls };
+        body.stock.forEach((s) => {
+          const l = next[s.product_id];
+          if (l && (l.variation_id ?? null) === (s.variation_id ?? null)) next[s.product_id] = { ...l, qty: Math.min(l.qty, s.available) };
+        });
+        return next;
+      });
+      setServerError('חלק מהמוצרים לא במלאי בכמות שביקשת. עדכנו את הכמויות לפי המלאי. אפשר לשלוח שוב.');
+    }
     else if (body?.error === 'rate_limited') setServerError('נשלחו יותר מדי בקשות מהכתובת הזו היום. אפשר לנסות שוב מחר או לפנות אלינו.');
     else setServerError('השליחה לא הצליחה. אפשר לנסות שוב בעוד רגע.');
   }
@@ -268,6 +289,7 @@ export default function WeizmannOrderForm() {
   const productRow = (p, selectLabel) => {
     const l = lines[p.product_id] || { qty: 0 };
     const v = p.variations.find((x) => x.variation_id === l.variation_id) || p.variations[0];
+    const limit = stockLimits[stockKey(p.product_id, v.variation_id)];
     return (
       <div key={p.product_id} className={`wz-prod${l.qty > 0 ? ' on' : ''}`}>
         <div className="wz-prod-name">
@@ -285,8 +307,9 @@ export default function WeizmannOrderForm() {
         <div className="wz-qty">
           <button type="button" aria-label="פחות" onClick={() => bump(p.product_id, -1)}>−</button>
           <span aria-live="polite">{l.qty || 0}</span>
-          <button type="button" aria-label="עוד" onClick={() => bump(p.product_id, 1)}>+</button>
+          <button type="button" aria-label="עוד" disabled={limit != null && (l.qty || 0) >= limit} onClick={() => bump(p.product_id, 1)}>+</button>
         </div>
+        {limit != null && <div className="wz-stock-note">{limit === 0 ? 'אזל מהמלאי' : `נשארו ${limit} במלאי`}</div>}
       </div>
     );
   };

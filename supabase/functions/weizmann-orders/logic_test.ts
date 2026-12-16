@@ -1,7 +1,7 @@
 import { assert, assertEquals } from "https://deno.land/std@0.168.0/testing/asserts.ts";
 import {
   applyBulkPricing, type CatalogRow, convertBody, findDoc, isWeizmannEmail, matchPo, matchPoForOrder, mflowDate, normalisePhone, normalisePoNumber,
-  quoteBody, sellNotes, SHIPPING_PRODUCT_ID, totals, validateRequest, WEIZMANN_CONTACT_ID,
+  quoteBody, sellNotes, SHIPPING_PRODUCT_ID, shortfalls, stockAt, stockKey, stockManaged, totals, validateRequest, WEIZMANN_CONTACT_ID,
 } from "./logic.ts";
 
 const catalog: CatalogRow[] = [
@@ -191,4 +191,33 @@ Deno.test("matchPoForOrder: customer upload attaches on PO number + exact total;
   assertEquals(wrongTotal.candidates, ["o1"]);
   assertEquals(matchPoForOrder({ po_number: null, total: 266, requester_name: null }, order).order_id, null);
   assertEquals(matchPoForOrder({ po_number: "4500871236", total: null, requester_name: null }, order).order_id, null);
+});
+
+Deno.test("stock: managed flag read from either field, unknown stays null", () => {
+  assertEquals(stockManaged({ enable_stock: 1 }), true);
+  assertEquals(stockManaged({ enable_stock: 0 }), false);
+  assertEquals(stockManaged({ manage_stock: true }), true);
+  assertEquals(stockManaged({ name: "x" }), null);
+  assertEquals(stockManaged(null), null);
+});
+
+Deno.test("stock: quantity at our location, single and variable", () => {
+  const single = { success: true, data: { stocks: [{ location_id: 1, quantity: 9 }, { location_id: 707, quantity: "1.0000" }] } };
+  assertEquals(stockAt(single, 707, null), 1);
+  const variable = { data: { variations: [{ variation_id: 5, stocks: [{ location_id: 707, quantity: 3 }] }, { id: 6, stocks: [{ location_id: 707, quantity: -2 }] }] } };
+  assertEquals(stockAt(variable, 707, 5), 3);
+  assertEquals(stockAt(variable, 707, 6), 0);
+  assertEquals(stockAt(variable, 707, 7), null);
+  assertEquals(stockAt(single, 999, null), null);
+  assertEquals(stockAt({}, 707, null), null);
+});
+
+Deno.test("stock: only lines above a known stock are short", () => {
+  const items = [
+    { product_id: 1, variation_id: null, qty: 2 },
+    { product_id: 2, variation_id: 9, qty: 5 },
+    { product_id: 3, variation_id: null, qty: 4 },
+  ];
+  const avail = new Map<string, number | null>([[stockKey(1, null), 1], [stockKey(2, 9), 5], [stockKey(3, null), null]]);
+  assertEquals(shortfalls(items, avail), [{ product_id: 1, variation_id: null, available: 1 }]);
 });
