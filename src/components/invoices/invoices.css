@@ -138,9 +138,6 @@
   flex-wrap: wrap;
   gap: 12px 16px;
 }
-.invoices-page .inv-delivery-months { display: flex; flex-direction: column; }
-.invoices-page .inv-delivery-months > .inv-delivery-row { padding-block: 12px; }
-.invoices-page .inv-delivery-months > .inv-delivery-row + .inv-delivery-row { border-top: 1px solid var(--line); }
 .invoices-page .inv-delivery-sum { display: flex; flex-direction: column; gap: 8px; }
 .invoices-page .inv-delivery-total { font-size: 17px; font-weight: 500; color: var(--ink); }
 
