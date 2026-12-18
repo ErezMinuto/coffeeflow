@@ -49,6 +49,17 @@ ATTEMPTS = 2              # per animated shot: one retry after a HARD failure
 USD_PER_VIDEO_SECOND = 0.07  # 720p, 5,792 output tokens/s at $12/1M (pricing page, 2026-12-04)
 
 HARD = ('steam', 'text', 'brands', 'bags')
+
+# Brands of Minuto's OWN equipment that may stay in a clip when they are the real label
+# already in the photo (owner, 2026-12-18: "it is ok to show Coffee-Tech Engineering, it is
+# our roasting machine brand"). The exemption covers only what the photo already shows: a
+# garbled, moved or newly painted label still fails "text". This does not apply to
+# generated images; seo-agent/prompts/visual.ts keeps "NO visible COFFEE-TECH text in the
+# render", because there the model draws the label itself.
+OWN_BRANDS = ('Coffee-Tech Engineering (also written COFFEE-TECH; the maker of Minuto\'s drum roaster)',)
+OWN_BRANDS_NOTE = ('EXCEPTION: these are brands of Minuto\'s own equipment and are allowed (ok=true) when they '
+                   'are the real label already visible in the first frame/original photo: '
+                   + '; '.join(OWN_BRANDS) + '.')
 SOFT = ('anatomy', 'objects', 'physics', 'realism')
 
 DEFAULT_PERSON = ('a FICTIONAL adult in their early 30s with a clearly different face, hair and build '
@@ -71,7 +82,7 @@ CLIP_QA_PROMPT = """You are a strict visual QA reviewer for Minuto, a specialty 
 Watch this AI-generated vertical video frame by frame and check each rule. Be strict.
 - steam: any steam, vapour or smoke rising from a drink (fail if any, even faint).
 - text: NEW or GARBLED text, letters, numbers, signs or logos that appear or morph during the clip. Text that was already in the first frame and stays stable or blurred is fine.
-- brands: any recognisable logo or brand name of a company.
+- brands: any recognisable logo or brand name of a company. {own_brands}
 - bags: any coffee bag, pouch or coffee packaging.
 - anatomy: faces, hands or fingers that deform, melt, flicker or change identity.
 - objects: objects that appear, vanish, duplicate or morph (cups, latte art, furniture, lamps, cars, bicycles).
@@ -84,11 +95,13 @@ Image 1 is the ORIGINAL photo. Image 2 is an AI edit that must replace the perso
 - identity: could the person in image 2 be mistaken for the person in image 1 (same face, hair, beard, build or clothes)? ok=true only if clearly a different individual.
 - steam: any steam or vapour rising from a drink in image 2.
 - text: any NEW or garbled text, letters, signs or logos in image 2 that were not in image 1.
-- brands: any recognisable logo or brand name of a company in image 2.
+- brands: any recognisable logo or brand name of a company in image 2. {own_brands}
 - bags: any coffee bag, pouch or packaging added in image 2.
 - anatomy: deformed hands, fingers or face in image 2.
 - objects: objects added, removed or changed versus image 1 (other than the person).
 Reply ONLY with JSON: {"checks":{"identity":{"ok":true,"note":""},"steam":{...},"text":{...},"brands":{...},"bags":{...},"anatomy":{...},"objects":{...}},"summary":""}"""
+CLIP_QA_PROMPT = CLIP_QA_PROMPT.replace('{own_brands}', OWN_BRANDS_NOTE)
+STILL_QA_PROMPT = STILL_QA_PROMPT.replace('{own_brands}', OWN_BRANDS_NOTE)
 STILL_HARD = ('identity', 'steam', 'text', 'brands', 'bags')
 
 
