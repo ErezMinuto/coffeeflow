@@ -185,7 +185,7 @@ serve(async (req) => {
     }).eq('platform', 'google')
 
     const customerId = Deno.env.get('GOOGLE_CUSTOMER_ID')!.replace(/-/g, '')
-    const apiUrl = `https://googleads.googleapis.com/v24/customers/${customerId}/googleAds:search`
+    const apiUrl = `https://googleads.googleapis.com/v26/customers/${customerId}/googleAds:search`
     const apiHeaders = {
       'Authorization':    `Bearer ${accessToken}`,
       'developer-token':  devToken ?? '',
@@ -220,7 +220,7 @@ serve(async (req) => {
             customer.time_zone,
             customer.auto_tagging_enabled,
             customer.conversion_tracking_setting.conversion_tracking_status,
-            customer.conversion_tracking_setting.enhanced_conversions_for_leads_enabled,
+            customer.conversion_tracking_setting.effective_enablement_setting,
             customer.test_account,
             customer.manager
           FROM customer
@@ -236,7 +236,12 @@ serve(async (req) => {
             time_zone:                  c.timeZone ?? null,
             auto_tagging_enabled:       c.autoTaggingEnabled ?? null,
             conversion_tracking_status: ct.conversionTrackingStatus ?? null,
-            has_enhanced_conversions:   ct.enhancedConversionsForLeadsEnabled ?? null,
+            // v26 removed enhanced_conversions_for_leads_enabled. Its replacement is an
+            // account-level enum (ON / OFF / UNKNOWN) covering enhanced conversions in
+            // general, and the effective value includes inheritance from a manager.
+            has_enhanced_conversions:   ct.effectiveEnablementSetting === 'ON' ? true
+                                      : ct.effectiveEnablementSetting === 'OFF' ? false
+                                      : null,
             test_account:               c.testAccount ?? null,
             manager:                    c.manager ?? null,
             synced_at:                  new Date().toISOString(),
