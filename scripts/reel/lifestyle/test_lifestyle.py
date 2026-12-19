@@ -162,6 +162,17 @@ class OwnBrandsTests(unittest.TestCase):
         self.assertIn('brands', L.STILL_HARD)
 
 
+class BackgroundBagsTests(unittest.TestCase):
+    def test_background_bags_allowed_but_bag_stays_a_hard_rule(self):
+        self.assertIn('BACKGROUND of the first frame', L.CLIP_QA_PROMPT)
+        self.assertIn('NEW (not in the first frame)', L.CLIP_QA_PROMPT)
+        self.assertIn('bags', L.HARD)
+        # a real bag photo is still never animated
+        with self.assertRaises(L.SpecError):
+            L.validate({'shots': [{'photo': 'upload_images_ready/9x16/bag_scenes/guji_counter.jpg',
+                                   'mode': 'animate', 'motion': 'x'}]})
+
+
 class ParsingTests(unittest.TestCase):
     def test_find_video_in_interaction_steps(self):
         resp = {'id': 'v1_x', 'status': 'completed', 'steps': [

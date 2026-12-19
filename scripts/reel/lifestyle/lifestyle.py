@@ -93,7 +93,7 @@ Watch this AI-generated vertical video frame by frame and check each rule. Be st
 - steam: any steam, vapour or smoke rising from a drink (fail if any, even faint).
 - text: NEW or GARBLED text, letters, numbers, signs or logos that appear or morph during the clip. Text that was already in the first frame and stays stable or blurred is fine.
 - brands: any recognisable logo or brand name of a company. {own_brands}
-- bags: any coffee bag, pouch or coffee packaging.
+- bags: a coffee bag, pouch or coffee packaging that is NEW (not in the first frame), that becomes the main subject or comes into sharp focus, or that changes shape. EXCEPTION (owner, 2026-12-19): real bags that are already standing in the BACKGROUND of the first frame (e.g. on a shelf) are allowed (ok=true for bags); a garbled label on them still fails "text".
 - anatomy: faces, hands or fingers that deform, melt, flicker or change identity.
 - objects: objects that appear, vanish, duplicate or morph (cups, latte art, furniture, lamps, cars, bicycles).
 - physics: unnatural motion (sliding, warping background, liquids behaving wrongly).
