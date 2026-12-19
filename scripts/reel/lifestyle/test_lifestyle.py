@@ -148,10 +148,12 @@ class PolicyTests(unittest.TestCase):
 
 
 class OwnBrandsTests(unittest.TestCase):
-    def test_coffee_tech_exempted_in_both_qa_prompts(self):
+    def test_own_equipment_brands_exempted_in_both_qa_prompts(self):
         for prompt in (L.CLIP_QA_PROMPT, L.STILL_QA_PROMPT):
-            self.assertIn('Coffee-Tech Engineering', prompt)
-            self.assertIn('already visible', prompt)
+            for brand in ('Coffee-Tech Engineering', 'La Marzocco', 'Chemex', 'Hario', 'Bialetti', 'AeroPress'):
+                self.assertIn(brand, prompt)
+            self.assertIn('Any other company', prompt)
+            self.assertIn('already in the first frame', prompt)
             self.assertNotIn('{own_brands}', prompt)
 
     def test_brands_and_text_stay_hard_rules(self):

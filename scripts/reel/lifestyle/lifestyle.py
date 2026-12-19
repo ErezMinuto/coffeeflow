@@ -50,16 +50,26 @@ USD_PER_VIDEO_SECOND = 0.07  # 720p, 5,792 output tokens/s at $12/1M (pricing pa
 
 HARD = ('steam', 'text', 'brands', 'bags')
 
-# Brands of Minuto's OWN equipment that may stay in a clip when they are the real label
-# already in the photo (owner, 2026-12-18: "it is ok to show Coffee-Tech Engineering, it is
-# our roasting machine brand"). The exemption covers only what the photo already shows: a
-# garbled, moved or newly painted label still fails "text". This does not apply to
-# generated images; seo-agent/prompts/visual.ts keeps "NO visible COFFEE-TECH text in the
-# render", because there the model draws the label itself.
-OWN_BRANDS = ('Coffee-Tech Engineering (also written COFFEE-TECH; the maker of Minuto\'s drum roaster)',)
-OWN_BRANDS_NOTE = ('EXCEPTION: these are brands of Minuto\'s own equipment and are allowed (ok=true) when they '
-                   'are the real label already visible in the first frame/original photo: '
-                   + '; '.join(OWN_BRANDS) + '.')
+# Brands of the equipment Minuto works with. They may appear in a clip (owner, 2026-12-18:
+# "all equipment we work with that is branded may show its brand name; other brands'
+# names may not"). This is an explicit list so it can be reviewed: the brands in the image
+# library index (_shared/photo_index.ts). Add a brand here when new equipment joins.
+# Only the REAL equipment or its real label from the photo is exempt: a garbled, moved or
+# newly painted label still fails "text", and any other company's brand still fails
+# "brands". This does not apply to generated images: seo-agent/prompts/visual.ts and
+# _shared/art_director.ts keep their own lettering rules, because there the model
+# draws the label itself.
+OWN_BRANDS = (
+    'Coffee-Tech Engineering / COFFEE-TECH (Minuto\'s drum roaster)',
+    'La Marzocco / Strada (Minuto\'s espresso machine)',
+    'Chemex (brewer)',
+    'Hario / V60 (dripper, server, kettle)',
+    'Bialetti (moka pot)',
+    'AeroPress (brewer)',
+)
+OWN_BRANDS_NOTE = ('EXCEPTION: the following are brands of equipment Minuto works with. They are allowed '
+                   '(ok=true for brands) when it is the real equipment, or its real label, already in the first '
+                   'frame / original photo: ' + '; '.join(OWN_BRANDS) + '. Any other company\'s brand still fails.')
 SOFT = ('anatomy', 'objects', 'physics', 'realism')
 
 DEFAULT_PERSON = ('a FICTIONAL adult in their early 30s with a clearly different face, hair and build '
