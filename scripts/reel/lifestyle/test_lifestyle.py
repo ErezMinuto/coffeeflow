@@ -148,16 +148,29 @@ class PolicyTests(unittest.TestCase):
 
 
 class OwnBrandsTests(unittest.TestCase):
-    def test_coffee_tech_exempted_in_both_qa_prompts(self):
+    def test_own_equipment_brands_exempted_in_both_qa_prompts(self):
         for prompt in (L.CLIP_QA_PROMPT, L.STILL_QA_PROMPT):
-            self.assertIn('Coffee-Tech Engineering', prompt)
-            self.assertIn('already visible', prompt)
+            for brand in ('Coffee-Tech Engineering', 'La Marzocco', 'Chemex', 'Hario', 'Bialetti', 'AeroPress'):
+                self.assertIn(brand, prompt)
+            self.assertIn('Any other company', prompt)
+            self.assertIn('already in the first frame', prompt)
             self.assertNotIn('{own_brands}', prompt)
 
     def test_brands_and_text_stay_hard_rules(self):
         self.assertIn('brands', L.HARD)
         self.assertIn('text', L.HARD)
         self.assertIn('brands', L.STILL_HARD)
+
+
+class BackgroundBagsTests(unittest.TestCase):
+    def test_background_bags_allowed_but_bag_stays_a_hard_rule(self):
+        self.assertIn('BACKGROUND of the first frame', L.CLIP_QA_PROMPT)
+        self.assertIn('NEW (not in the first frame)', L.CLIP_QA_PROMPT)
+        self.assertIn('bags', L.HARD)
+        # a real bag photo is still never animated
+        with self.assertRaises(L.SpecError):
+            L.validate({'shots': [{'photo': 'upload_images_ready/9x16/bag_scenes/guji_counter.jpg',
+                                   'mode': 'animate', 'motion': 'x'}]})
 
 
 class ParsingTests(unittest.TestCase):
