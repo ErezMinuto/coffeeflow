@@ -147,6 +147,19 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(L.judge(checks, L.STILL_HARD, ())['ok'])
 
 
+class OwnBrandsTests(unittest.TestCase):
+    def test_coffee_tech_exempted_in_both_qa_prompts(self):
+        for prompt in (L.CLIP_QA_PROMPT, L.STILL_QA_PROMPT):
+            self.assertIn('Coffee-Tech Engineering', prompt)
+            self.assertIn('already visible', prompt)
+            self.assertNotIn('{own_brands}', prompt)
+
+    def test_brands_and_text_stay_hard_rules(self):
+        self.assertIn('brands', L.HARD)
+        self.assertIn('text', L.HARD)
+        self.assertIn('brands', L.STILL_HARD)
+
+
 class ParsingTests(unittest.TestCase):
     def test_find_video_in_interaction_steps(self):
         resp = {'id': 'v1_x', 'status': 'completed', 'steps': [
