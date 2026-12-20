@@ -71,6 +71,20 @@ describe('buildInvoiceXlsx', () => {
     expect(rows[3][1]).toBe('סה״כ');
     expect(rows).toHaveLength(4);   // header, 2 invoices, totals
   });
+  test('a bookkeeper package: invoice month, late mark and file name; totals follow the shifted columns', async () => {
+    const blob = await buildInvoiceXlsx(ROWS, {
+      withMonth: true, late: new Set(['a']), fileNames: new Map([['a', '2026-10/a.pdf']]), sheetName: 'סיכום-החבילה',
+    });
+    const rows = await readXlsxRows(await blobToArrayBuffer(blob));
+    const col = (h) => rows[0].indexOf(h);
+    expect(col('חודש החשבונית')).toBe(1);
+    expect(rows[1][col('חודש החשבונית')]).toBe('10/2026');
+    expect(rows[1][col('מחודש שכבר נשלח')]).toBe('כן');
+    expect(rows[2][col('מחודש שכבר נשלח')] ?? null).toBeNull();
+    expect(rows[1][col('קובץ')]).toBe('2026-10/a.pdf');
+    expect(Number(rows[3][col('סה״כ כולל מע״מ')])).toBe(3660);
+    expect(invoiceSheetXml(ROWS, { withMonth: true, late: new Set() })).toContain('<f>SUM(J2:J3)</f>');
+  });
   test('an empty month still builds', async () => {
     const rows = await readXlsxRows(await blobToArrayBuffer(await buildInvoiceXlsx([])));
     expect(rows).toHaveLength(2);   // header + empty totals row

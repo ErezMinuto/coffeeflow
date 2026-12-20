@@ -12,9 +12,15 @@ const S = { text: 0, header: 1, date: 2, money: 3, totalLabel: 4, totalMoney: 5 
 
 const STATUS_LABELS = { confirmed: 'אושר', pending_review: 'ממתין לבדיקה' };
 
+const monthOf = (d) => (d ? `${d.slice(5, 7)}/${d.slice(0, 4)}` : null);
+
 // header, width, kind ('text' | 'date' | 'money'), value(row, ctx); onlyWith: shown only when that option is given
 export const INVOICE_COLUMNS = [
   { header: 'תאריך', width: 12, kind: 'date', value: (r) => r.invoice_date },
+  // In a package to the bookkeeper: which month the invoice belongs to, and
+  // whether that month had already been sent before (a late invoice).
+  { header: 'חודש החשבונית', width: 13, kind: 'text', value: (r) => monthOf(r.invoice_date), onlyWith: 'withMonth' },
+  { header: 'מחודש שכבר נשלח', width: 15, kind: 'text', value: (r, ctx) => (ctx.late.has(r.id) ? 'כן' : null), onlyWith: 'late' },
   { header: 'ספק', width: 30, kind: 'text', value: (r) => r.supplier_name },
   { header: 'ח.פ / ע.מ', width: 13, kind: 'text', value: (r) => r.supplier_tax_id },
   { header: 'מספר חשבונית', width: 16, kind: 'text', value: (r) => r.invoice_number },
@@ -28,7 +34,12 @@ export const INVOICE_COLUMNS = [
   { header: 'נקלט בהנה״ח', width: 12, kind: 'text', value: (r, ctx) => (ctx.booked ? (ctx.booked.has(r.id) ? 'כן' : '') : null), onlyWith: 'booked' },
   { header: 'הועלה ע״י', width: 18, kind: 'text', value: (r) => r.uploaded_by_name },
   { header: 'תאריך העלאה', width: 12, kind: 'date', value: (r) => (r.created_at ? String(r.created_at).slice(0, 10) : null) },
+  // In a ZIP: the invoice's file inside it.
+  { header: 'קובץ', width: 40, kind: 'text', value: (r, ctx) => ctx.fileNames.get(r.id), onlyWith: 'fileNames' },
 ];
+
+/** The columns these options turn on. */
+const columnsFor = (opts) => INVOICE_COLUMNS.filter((c) => !c.onlyWith || opts[c.onlyWith]);
 
 // XML 1.0 forbids most control characters; a stray one makes Excel refuse the file.
 const xml = (s) => String(s)
@@ -72,9 +83,9 @@ function cell(ref, value, kind, style) {
 }
 
 /** The sheet XML for these invoices. Exported for tests. */
-export function invoiceSheetXml(rows, { booked } = {}) {
-  const cols = INVOICE_COLUMNS.filter((c) => !c.onlyWith || (c.onlyWith === 'booked' && booked));
-  const ctx = { booked };
+export function invoiceSheetXml(rows, opts = {}) {
+  const cols = columnsFor(opts);
+  const ctx = opts;
   const last = colName(cols.length - 1);
   const out = [];
 
@@ -127,10 +138,14 @@ const STYLES = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
   + '</styleSheet>';
 
 /**
- * rows: supplier_invoices rows; booked: Set of invoice ids found in the
- * bookkeeper's ledger (adds a column), optional. → Blob (.xlsx)
+ * rows: supplier_invoices rows. Options, each adding a column:
+ *   booked: Set of invoice ids found in the bookkeeper's ledger
+ *   withMonth: true → the invoice's month
+ *   late: Set of invoice ids whose month had already been sent
+ *   fileNames: Map invoice id → its file name inside a ZIP
+ * → Blob (.xlsx)
  */
-export async function buildInvoiceXlsx(rows, { booked, sheetName = 'חשבוניות' } = {}) {
+export async function buildInvoiceXlsx(rows, { sheetName = 'חשבוניות', ...opts } = {}) {
   const { default: JSZip } = await import('jszip');
   const zip = new JSZip();
   // Sheet names: ≤ 31 chars, none of : \ / ? * [ ]
@@ -151,7 +166,7 @@ export async function buildInvoiceXlsx(rows, { booked, sheetName = 'חשבוני
     + '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
     + '<bookViews><workbookView/></bookViews>'   // right-to-left lives on the sheet view; workbookView has no such attribute
     + `<sheets><sheet name="${name}" sheetId="1" r:id="rId1"/></sheets>`
-    + (rows.length ? `<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">'${name.replace(/'/g, "''")}'!$A$1:$${colName(INVOICE_COLUMNS.filter((c) => !c.onlyWith || booked).length - 1)}$${rows.length + 1}</definedName></definedNames>` : '')
+    + (rows.length ? `<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">'${name.replace(/'/g, "''")}'!$A$1:$${colName(columnsFor(opts).length - 1)}$${rows.length + 1}</definedName></definedNames>` : '')
     + '</workbook>');
   zip.file('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
     + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
@@ -159,6 +174,6 @@ export async function buildInvoiceXlsx(rows, { booked, sheetName = 'חשבוני
     + '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
     + '</Relationships>');
   zip.file('xl/styles.xml', STYLES);
-  zip.file('xl/worksheets/sheet1.xml', invoiceSheetXml(rows, { booked }));
+  zip.file('xl/worksheets/sheet1.xml', invoiceSheetXml(rows, opts));
   return zip.generateAsync({ type: 'blob', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
 }

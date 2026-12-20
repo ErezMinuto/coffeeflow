@@ -491,7 +491,7 @@ export default function SupplierInvoices() {
     setZipping(`0/${rows.length}`);
     try {
       const { blob, failed } = await buildInvoiceZip(rows, {
-        indexName: `סיכום_${month}.csv`, booked, onProgress: (d, t) => setZipping(`${d}/${t}`),
+        indexName: `סיכום_${month}.xlsx`, booked, onProgress: (d, t) => setZipping(`${d}/${t}`),
       });
       saveBlob(blob, `חשבוניות-ספקים_${month}.zip`);
       showToast(failed.length ? `${failed.length} קבצים לא ירדו: ${failed.join(', ')}` : `ירדו ${rows.length} חשבוניות`, failed.length ? 'warning' : 'success');
