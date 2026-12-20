@@ -139,6 +139,29 @@ function AdjustToPo({ order, poTotal, onDone }) {
   );
 }
 
+// Cancelling cannot be undone from this page, so it asks once more, like the invoice.
+function CancelButton({ order, onDone }) {
+  const [armed, setArmed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  async function go() {
+    setBusy(true);
+    try {
+      const r = await call('cancel', { order_id: order.id });
+      toast.success(r.mflow_quote_left_open ? 'בוטל. הצעת המחיר נשארה ב־MFlow' : 'בוטל');
+      onDone();
+    } catch (e) { toast.error(e.message); }
+    setBusy(false); setArmed(false);
+  }
+  if (!armed) return <button className="btn btn-small" onClick={() => setArmed(true)}>ביטול</button>;
+  return (
+    <span className="wz-confirm-row">
+      <span>לבטל את ההזמנה של {order.requester_name}{order.total != null ? ` (${shekel(order.total)})` : ''}? אי אפשר להחזיר מכאן.</span>
+      <button className="btn danger btn-small" disabled={busy} onClick={go}>{busy ? 'מבטל…' : 'כן, לבטל'}</button>
+      <button className="btn btn-small" disabled={busy} onClick={() => setArmed(false)}>לא</button>
+    </span>
+  );
+}
+
 // MFlow's API cannot press its own "send to email" (it mails the customer-profile
 // address), so a person presses it in MFlow and confirms here.
 function InvoiceSent({ order, onDone }) {
@@ -250,11 +273,6 @@ export default function WeizmannOrders() {
     catch (e) { toast.error(e.message, { id }); }
   }
 
-  async function cancel(o) {
-    try { const r = await call('cancel', { order_id: o.id }); toast.success(r.mflow_quote_left_open ? 'בוטל. הצעת המחיר נשארה ב־MFlow' : 'בוטל'); load(); }
-    catch (e) { toast.error(e.message); }
-  }
-
   const count = (s) => orders.filter((o) => o.status === s).length;
   const openOrders = orders.filter((o) => o.status === 'quote_sent');
   const toSend = orders.filter((o) => ['invoiced', 'shipped'].includes(o.status) && o.invoice_doc_no && !o.invoice_sent_at).length;
@@ -324,7 +342,7 @@ export default function WeizmannOrders() {
                       : <InvoiceButton order={o} onDone={load} />)}
                     {o.status === 'invoiced' && <ShipForm order={o} defaultName={user?.fullName || user?.firstName} onDone={load} />}
                     {['pending_confirm', 'quote_sent', 'po_received', 'failed'].includes(o.status) && (
-                      <button className="btn btn-small" onClick={() => cancel(o)}>ביטול</button>
+                      <CancelButton order={o} onDone={load} />
                     )}
                   </td>
                 </tr>
