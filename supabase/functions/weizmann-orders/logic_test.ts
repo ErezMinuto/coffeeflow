@@ -1,6 +1,6 @@
 import { assert, assertEquals } from "https://deno.land/std@0.168.0/testing/asserts.ts";
 import {
-  applyBulkPricing, type CatalogRow, convertBody, findDoc, isWeizmannEmail, matchPo, matchPoForOrder, mflowDate, normalisePhone, normalisePoNumber,
+  adjustItems, adjustQuoteBody, applyBulkPricing, type CatalogRow, convertBody, type OrderItem, poTotalMismatch, quoteMatches, findDoc, isWeizmannEmail, matchPo, matchPoForOrder, mflowDate, normalisePhone, normalisePoNumber,
   quoteBody, sellNotes, SHIPPING_PRODUCT_ID, totals, validateRequest, WEIZMANN_CONTACT_ID,
 } from "./logic.ts";
 
@@ -191,4 +191,127 @@ Deno.test("matchPoForOrder: customer upload attaches on PO number + exact total;
   assertEquals(wrongTotal.candidates, ["o1"]);
   assertEquals(matchPoForOrder({ po_number: null, total: 266, requester_name: null }, order).order_id, null);
   assertEquals(matchPoForOrder({ po_number: "4500871236", total: null, requester_name: null }, order).order_id, null);
+});
+
+// ── PO smaller than the quote ───────────────────────────────────────────────
+// The real case (2026-12-20): 2 filters + 1 tablets + ₪30 shipping quoted at ₪216,
+// the PO says ₪153.99 (one filter).
+const jura: OrderItem[] = [
+  { product_id: 952221, variation_id: null, name: "פילטר", variation_name: null, qty: 2, unit_price: 62 },
+  { product_id: 1220578, variation_id: null, name: "טבליות", variation_name: null, qty: 1, unit_price: 62 },
+];
+
+Deno.test("poTotalMismatch: rounding passes, ₪1 or more is a mismatch, unknown is not checked", () => {
+  assert(!poTotalMismatch(784.02, 784));
+  assert(!poTotalMismatch(153.99, 154));
+  assert(poTotalMismatch(153.99, 216));
+  assert(poTotalMismatch("471.58", 524));
+  assert(!poTotalMismatch(null, 216));
+  assert(!poTotalMismatch("", 216));
+});
+
+Deno.test("adjustItems: the real case lands on the PO total, shipping kept", () => {
+  const r = adjustItems(jura, [{ product_id: 952221, variation_id: null, qty: 1 }], 153.99);
+  assert(r.ok);
+  if (r.ok) {
+    assertEquals(r.value.items.map((i) => i.qty), [1, 1]);
+    assertEquals([r.value.subtotal, r.value.shipping, r.value.total], [124, 30, 154]);
+  }
+});
+
+Deno.test("adjustItems: only decreases, at least one line, total must equal the PO", () => {
+  const up = adjustItems(jura, [{ product_id: 952221, variation_id: null, qty: 3 }], 216);
+  assert(!up.ok);
+  const none = adjustItems(jura, [{ product_id: 952221, qty: 0 }, { product_id: 1220578, qty: 0 }], 30);
+  assert(!none.ok);
+  const same = adjustItems(jura, [{ product_id: 952221, qty: 2 }], 216);
+  assert(!same.ok);
+  // Two filters, no tablets, is also ₪154: the total alone cannot tell which line
+  // the PO dropped, so staff pick the lines from the PO itself.
+  assert(adjustItems(jura, [{ product_id: 1220578, qty: 0 }], 153.99).ok);
+  const off = adjustItems(jura, [{ product_id: 952221, qty: 0 }], 153.99); // tablets alone = 62+30 = 92
+  assert(!off.ok);
+  assert(!adjustItems(jura, [{ product_id: 999, qty: 0 }], 154).ok);
+  assert(!adjustItems(jura, [{ product_id: 952221, qty: 1.5 }], 154).ok);
+  assert(!adjustItems(jura, [{ product_id: 952221, qty: 1 }], null).ok);
+  assert(!adjustItems(jura, [], 154).ok);
+});
+
+Deno.test("adjustItems: going below ₪300 adds ₪30 shipping; capsules keep the quoted ₪16", () => {
+  const caps: OrderItem[] = [{ product_id: 5, variation_id: 50, name: "קפסולות", variation_name: "x", qty: 20, unit_price: 16 }];
+  const r = adjustItems(caps, [{ product_id: 5, variation_id: 50, qty: 5 }], 110);
+  assert(r.ok);
+  if (r.ok) assertEquals([r.value.items[0].unit_price, r.value.shipping, r.value.total], [16, 30, 110]);
+});
+
+const mflowSell = {
+  final_total: 216,
+  sell_items: [
+    { id: 11, product_id: 952221, variation_id: null, type: "single", quantity: "2.0000", unit_id: 370, unit_price_inc_tax: "62.0000", tax_id: 328 },
+    { id: 12, product_id: 1220578, variation_id: null, type: "single", quantity: "1.0000", unit_id: 370, unit_price_inc_tax: "62.0000", tax_id: 328 },
+    { id: 13, product_id: SHIPPING_PRODUCT_ID, variation_id: null, type: "single", quantity: "1.0000", unit_id: 370, unit_price_inc_tax: "30.0000", tax_id: 328 },
+  ],
+};
+
+Deno.test("adjustQuoteBody: rewrites quantities on the same lines, stays a quotation", () => {
+  const a = adjustItems(jura, [{ product_id: 952221, variation_id: null, qty: 1 }], 153.99);
+  assert(a.ok);
+  if (!a.ok) return;
+  const r = adjustQuoteBody(mflowSell, jura, a.value, "notes", new Date("2026-12-20T10:00:00Z"));
+  assert(r.ok);
+  if (!r.ok) return;
+  assertEquals(r.body.doc_type, "quotation");
+  assertEquals(r.body.converting_doc, undefined);
+  assertEquals(r.body.contact_id, WEIZMANN_CONTACT_ID);
+  assertEquals(r.body.final_total, 154);
+  const lines = r.body.sell_items as Record<string, unknown>[];
+  assertEquals(lines.map((l) => [l.id, l.quantity, l.unit_price]), [[11, 1, 62], [12, 1, 62], [13, 1, 30]]);
+});
+
+Deno.test("adjustQuoteBody: a removed line is left out; shipping added when it becomes due", () => {
+  const big: OrderItem[] = [
+    { product_id: 1, variation_id: null, name: "a", variation_name: null, qty: 2, unit_price: 131 },
+    { product_id: 2, variation_id: 7, name: "b", variation_name: "v", qty: 1, unit_price: 59 },
+  ];
+  const sell = { sell_items: [
+    { id: 1, product_id: 1, variation_id: null, quantity: 2, unit_price_inc_tax: 131 },
+    { id: 2, product_id: 2, variation_id: 7, quantity: 1, unit_price_inc_tax: 59 },
+  ] };
+  const a = adjustItems(big, [{ product_id: 2, variation_id: 7, qty: 0 }, { product_id: 1, qty: 1 }], 161);
+  assert(a.ok);
+  if (!a.ok) return;
+  const r = adjustQuoteBody(sell, big, a.value, "n", new Date());
+  assert(r.ok);
+  if (!r.ok) return;
+  const lines = r.body.sell_items as Record<string, unknown>[];
+  assertEquals(lines.length, 2);
+  assertEquals([lines[0].id, lines[0].quantity], [1, 1]);
+  assertEquals([lines[1].id, lines[1].product_id, lines[1].unit_price], [undefined, SHIPPING_PRODUCT_ID, 30]);
+});
+
+Deno.test("adjustQuoteBody: refuses when MFlow is not what the order says", () => {
+  const a = adjustItems(jura, [{ product_id: 952221, qty: 1 }], 154);
+  assert(a.ok);
+  if (!a.ok) return;
+  const priced = structuredClone(mflowSell); priced.sell_items[0].unit_price_inc_tax = "59.0000";
+  assert(!adjustQuoteBody(priced, jura, a.value, "n", new Date()).ok);
+  const edited = structuredClone(mflowSell); edited.sell_items[0].quantity = "3.0000";
+  assert(!adjustQuoteBody(edited, jura, a.value, "n", new Date()).ok);
+  const extra = structuredClone(mflowSell); extra.sell_items.push({ ...extra.sell_items[0], id: 99, product_id: 4242 });
+  assert(!adjustQuoteBody(extra, jura, a.value, "n", new Date()).ok);
+  const missing = structuredClone(mflowSell); missing.sell_items.splice(1, 1);
+  assert(!adjustQuoteBody(missing, jura, a.value, "n", new Date()).ok);
+});
+
+Deno.test("quoteMatches: checks total, quantities and shipping after the update", () => {
+  const a = adjustItems(jura, [{ product_id: 952221, qty: 1 }], 154);
+  assert(a.ok);
+  if (!a.ok) return;
+  const good = structuredClone(mflowSell); good.final_total = 154; good.sell_items[0].quantity = "1.0000";
+  assertEquals(quoteMatches(good, a.value), null);
+  assert(quoteMatches(mflowSell, a.value) !== null);                 // nothing changed
+  const kept = structuredClone(good); kept.final_total = 216;
+  assert(quoteMatches(kept, a.value) !== null);
+  const noShip = structuredClone(good); noShip.sell_items.pop();
+  assert(quoteMatches(noShip, a.value) !== null);
 });

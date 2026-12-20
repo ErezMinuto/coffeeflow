@@ -129,3 +129,15 @@
 .wz-result-name b { font-weight: 500; }
 .wz-result-name span { color: var(--muted); font-variant-numeric: tabular-nums; }
 .wz-added { font-size: 13px; color: var(--ok); padding: 6px 4px; }
+
+/* PO smaller than the quote: lower the quantities to the PO */
+.wz-adjust { display: grid; gap: 6px; white-space: normal; min-width: 260px; max-width: 360px; }
+.wz-adjust .meta { color: var(--muted); font-size: 12px; }
+.wz-adjust-row { display: grid; grid-template-columns: minmax(0, 1fr) 64px auto; gap: 6px; align-items: center; font-size: 13px; }
+.wz-adjust-row input {
+  border: 1px solid var(--line-strong); border-radius: var(--radius-sm); padding: 6px 8px; font: inherit; font-size: 13px;
+  background: var(--surface); color: var(--ink); min-width: 0; font-variant-numeric: tabular-nums;
+}
+.wz-adjust-row input:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.wz-adjust-sum { display: grid; gap: 4px; font-size: 13px; }
+@media (max-width: 860px) { .wz-adjust-row input { font-size: 16px; } }
