@@ -90,6 +90,55 @@ function InvoiceButton({ order, onDone }) {
   );
 }
 
+// The PO approved fewer units than the quote. Staff set the quantities the PO
+// shows; the server previews first (dry run), then rewrites the MFlow quote.
+// Prices stay as quoted; shipping comes back below ₪300.
+const itemKey = (i) => `${i.product_id}:${i.variation_id ?? 'null'}`;
+function AdjustToPo({ order, poTotal, onDone }) {
+  const items = order.items || [];
+  const [open, setOpen] = useState(false);
+  const [qty, setQty] = useState(() => Object.fromEntries(items.map((i) => [itemKey(i), i.qty])));
+  const [preview, setPreview] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const changes = items.map((i) => ({ product_id: i.product_id, variation_id: i.variation_id, qty: Number(qty[itemKey(i)]) }));
+  const setOne = (k, v) => { setQty((q) => ({ ...q, [k]: v })); setPreview(null); };
+  async function run(dryRun) {
+    setBusy(true);
+    try {
+      const r = await call('adjust_to_po', { order_id: order.id, items: changes, dry_run: dryRun });
+      if (r.dry_run) setPreview(r);
+      else { toast.success(`הצעת המחיר עודכנה ב־MFlow ל־${shekel(r.after.total)}. אפשר להפיק חשבונית`); setOpen(false); onDone(); }
+    } catch (e) { toast.error(e.message); setPreview(null); }
+    setBusy(false);
+  }
+  if (!open) return <button className="btn btn-primary btn-small" onClick={() => setOpen(true)}>עדכון לפי הז״ר</button>;
+  return (
+    <div className="wz-adjust">
+      <span className="meta">כמויות לפי הז״ר ({shekel(poTotal)}). אפשר רק להקטין.</span>
+      {items.map((i) => (
+        <label key={itemKey(i)} className="wz-adjust-row">
+          <span>{i.name}{i.variation_name ? <span className="meta"> · {i.variation_name}</span> : null}</span>
+          <input type="number" inputMode="numeric" min={0} max={i.qty} step={1} value={qty[itemKey(i)]}
+            aria-label={`כמות ${i.name}`} onChange={(e) => setOne(itemKey(i), e.target.value)} />
+          <span className="meta num">מתוך {i.qty}</span>
+        </label>
+      ))}
+      {preview && (
+        <div className="wz-adjust-sum num">
+          <span>{shekel(preview.before.total)} ← {shekel(preview.after.total)}{preview.after.shipping ? ` (כולל ${shekel(preview.after.shipping)} משלוח)` : ''}</span>
+          {!preview.enabled && <span className="wz-warn">העדכון ב־MFlow עוד כבוי (ops_profile: weizmann_po_adjust). זו רק תצוגה מקדימה.</span>}
+        </div>
+      )}
+      <span className="wz-confirm-row">
+        {preview?.enabled
+          ? <button className="btn btn-primary btn-small" disabled={busy} onClick={() => run(false)}>{busy ? 'מעדכן…' : `לעדכן ב־MFlow ל־${shekel(preview.after.total)}`}</button>
+          : <button className="btn btn-small" disabled={busy} onClick={() => run(true)}>{busy ? 'בודק…' : 'תצוגה מקדימה'}</button>}
+        <button className="btn btn-small" disabled={busy} onClick={() => { setOpen(false); setPreview(null); }}>ביטול</button>
+      </span>
+    </div>
+  );
+}
+
 // MFlow's API cannot press its own "send to email" (it mails the customer-profile
 // address), so a person presses it in MFlow and confirms here.
 function InvoiceSent({ order, onDone }) {
@@ -155,6 +204,7 @@ export default function WeizmannOrders() {
   const { user } = useUser();
   const [orders, setOrders] = useState([]);
   const [pos, setPos] = useState([]);
+  const [poTotals, setPoTotals] = useState({});
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef(null);
@@ -166,6 +216,12 @@ export default function WeizmannOrders() {
     ]);
     if (o.error) toast.error(o.error.message); else setOrders(o.data);
     if (!p.error) setPos(p.data);
+    // PO totals of orders waiting for an invoice, to catch a PO smaller than the quote.
+    const poIds = (o.data || []).filter((x) => x.status === 'po_received' && x.po_id).map((x) => x.po_id);
+    if (poIds.length) {
+      const t = await supabase.from('weizmann_pos').select('id,po_total').in('id', poIds);
+      if (!t.error) setPoTotals(Object.fromEntries(t.data.map((r) => [r.id, r.po_total])));
+    } else setPoTotals({});
     setLoading(false);
   }, []);
   useEffect(() => { load(); }, [load]);
@@ -240,7 +296,11 @@ export default function WeizmannOrders() {
             <tbody>
               {loading && <tr><td colSpan={11} className="wz-empty">טוען…</td></tr>}
               {!loading && orders.length === 0 && <tr><td colSpan={11} className="wz-empty">עדיין אין הזמנות. הן יופיעו כאן אחרי שמישהו/י במכון ימלא/תמלא את הטופס בכתובת ‎/weizmann.</td></tr>}
-              {orders.map((o) => (
+              {orders.map((o) => {
+                const poTotal = o.status === 'po_received' ? poTotals[o.po_id] : null;
+                // Same ₪1 tolerance as the server (rounding like 784.02 vs 784 passes).
+                const poDiffers = poTotal != null && Math.abs(Number(poTotal) - Number(o.total)) >= 1;
+                return (
                 <tr key={o.id}>
                   <td className="num">{day(o.created_at)}</td>
                   <td>{o.requester_name}<div className="meta" dir="ltr">{o.requester_phone}</div></td>
@@ -251,20 +311,25 @@ export default function WeizmannOrders() {
                     {o.invoice_doc_no && (o.invoice_sent_at
                       ? <div className="meta">נשלחה {day(o.invoice_sent_at)}</div>
                       : ['invoiced', 'shipped'].includes(o.status) && <InvoiceSent order={o} onDone={load} />)}</td>
-                  <td className="num">{shekel(o.total)}</td>
+                  <td className="num">{shekel(o.total)}
+                    {poDiffers && <div><Tag tone="danger">בהז״ר {shekel(poTotal)}</Tag></div>}
+                    {o.po_adjustments?.length > 0 && <div className="meta">עודכן לפי הז״ר (היה {shekel(o.po_adjustments[0].before.total)})</div>}</td>
                   <td>{o.packed_by || '—'}</td>
                   <td className="num" dir="ltr">{o.tracking_number || '—'}</td>
                   <td><Tag tone={STATUS[o.status]?.tone}>{STATUS[o.status]?.label || o.status}</Tag>
                     {o.last_error && <div className="wz-error" title={o.last_error}>{o.last_error.slice(0, 120)}</div>}</td>
                   <td className="wz-act">
-                    {o.status === 'po_received' && <InvoiceButton order={o} onDone={load} />}
+                    {o.status === 'po_received' && (poDiffers
+                      ? <AdjustToPo order={o} poTotal={Number(poTotal)} onDone={load} />
+                      : <InvoiceButton order={o} onDone={load} />)}
                     {o.status === 'invoiced' && <ShipForm order={o} defaultName={user?.fullName || user?.firstName} onDone={load} />}
                     {['pending_confirm', 'quote_sent', 'po_received', 'failed'].includes(o.status) && (
                       <button className="btn btn-small" onClick={() => cancel(o)}>ביטול</button>
                     )}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

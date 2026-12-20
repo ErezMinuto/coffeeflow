@@ -28,7 +28,12 @@
  * Staff (Clerk token → public.is_staff()):
  *   assign_po      {po_id, order_id}       → a person settles a PO the matcher could not
  *   ignore_po      {po_id}
+ *   adjust_to_po   {order_id, items:[{product_id, variation_id, qty}], dry_run?}
+ *                                          → the PO approved fewer units: lower the quantities,
+ *                                            update the MFlow quotation to the PO total
+ *                                            (real writes only with ops_profile weizmann_po_adjust on)
  *   issue_invoice  {order_id}              → MFlow converts the quote into a tax invoice
+ *                                            (refused while the PO total differs from the order)
  *   mark_invoice_sent {order_id}           → staff pressed MFlow's own "send to email"
  *   mark_shipped   {order_id, tracking_number, packed_by}
  *   cancel         {order_id}
@@ -53,7 +58,8 @@ import {
   pickMflowMatch, SEARCH_SYSTEM, type ShopProduct, wooPrice,
 } from "./search.ts";
 import {
-  type CatalogRow, convertBody, findDoc, matchPo, matchPoForOrder, normalisePoNumber, quoteBody, sellNotes, validateRequest,
+  adjustItems, adjustQuoteBody, type CatalogRow, convertBody, findDoc, matchPo, matchPoForOrder, normalisePoNumber, type OrderItem,
+  poTotalMismatch, quoteBody, quoteMatches, sellNotes, validateRequest,
 } from "./logic.ts";
 
 const SUPA_URL      = Deno.env.get("SUPABASE_URL") ?? "";
@@ -77,7 +83,7 @@ const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { ...CORS, "Content-Type": "application/json" } });
 
 const PUBLIC_ACTIONS = new Set(["catalog", "request", "confirm", "po_upload", "search", "resolve"]);
-const STAFF_ACTIONS  = new Set(["po_ingest", "assign_po", "ignore_po", "issue_invoice", "mark_invoice_sent", "mark_shipped", "cancel", "po_file_url", "refresh_catalog"]);
+const STAFF_ACTIONS  = new Set(["po_ingest", "assign_po", "ignore_po", "adjust_to_po", "issue_invoice", "mark_invoice_sent", "mark_shipped", "cancel", "po_file_url", "refresh_catalog"]);
 
 // ── MFlow: 30 req/min with a penalty cooldown, so keep a 2.2 s gap ──────────
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -613,12 +619,106 @@ async function handleAssignPo(supabase: Supa, log: Logger, body: Record<string, 
   return json({ ok: true });
 }
 
+// ── staff: PO smaller than the quote ────────────────────────────────────────
+// A short lock so the quote is never rewritten while an invoice is being issued
+// (or twice at once). A lock older than ADJUST_LOCK_MS is from a killed run.
+const ADJUST_LOCK_MS = 5 * 60_000;
+const unlockedFilter = () => `adjusting_since.is.null,adjusting_since.lt.${new Date(Date.now() - ADJUST_LOCK_MS).toISOString()}`;
+
+async function poTotalOf(supabase: Supa, poId: string | null): Promise<number | null> {
+  if (!poId) return null;
+  const { data } = await supabase.from("weizmann_pos").select("po_total").eq("id", poId).maybeSingle();
+  return data?.po_total == null ? null : Number(data.po_total);
+}
+
+// Off until Erez switches it on: until then only dry runs (a preview) are served.
+async function adjustEnabled(supabase: Supa): Promise<boolean> {
+  const { data } = await supabase.from("ops_profile").select("value").eq("key", "weizmann_po_adjust").maybeSingle();
+  return data?.value?.enabled === true;
+}
+
+async function handleAdjustToPo(supabase: Supa, log: Logger, body: Record<string, unknown>, userId: string) {
+  const id = String(body.order_id ?? "");
+  const { data: o } = await supabase.from("weizmann_orders").select("*").eq("id", id).maybeSingle();
+  if (!o || o.status !== "po_received") return json({ ok: false, error: "אפשר לעדכן רק הזמנה שהז״ר שלה התקבלה ועוד לא הופקה חשבונית" }, 409);
+  const poTotal = await poTotalOf(supabase, o.po_id);
+  const original = (o.items ?? []) as OrderItem[];
+  const adj = adjustItems(original, body.items, poTotal);
+  if (!adj.ok) return json({ ok: false, error: adj.error }, 400);
+  const a = adj.value;
+  const enabled = await adjustEnabled(supabase);
+  const dryRun = body.dry_run === true || !enabled;
+
+  // Read MFlow even on a dry run, so the preview also proves the lines map.
+  const view = await mflow(`/api/v3/sells/view/${o.mflow_sell_id}`);
+  const sell = view.data?.data?.sell ?? view.data?.data;
+  if (!view.ok || !sell?.id) return json({ ok: false, error: mflowError(view) }, 502);
+  if (findDoc(sell, "tax_invoice")) return json({ ok: false, error: "כבר יש חשבונית מס על המכירה ב־MFlow" }, 409);
+  if (Math.abs(Number(sell.final_total) - Number(o.total)) >= 0.01) return json({ ok: false, error: `הסכום ב־MFlow (${sell.final_total}) שונה מההזמנה (${o.total}); לבדוק את ההצעה ב־MFlow` }, 409);
+  const built = adjustQuoteBody(sell, original, a, sellNotes(o, o.po_number), new Date());
+  if (!built.ok) return json({ ok: false, error: built.error }, 409);
+
+  const preview = { before: { items: original, total: Number(o.total) }, after: a, po_total: poTotal };
+  if (dryRun) {
+    log.info("adjust.dry_run", "PO adjustment previewed", { order_id: id, from: Number(o.total), to: a.total, enabled });
+    return json({ ok: true, dry_run: true, enabled, ...preview });
+  }
+
+  const now = () => new Date().toISOString();
+  const { data: claimed } = await supabase.from("weizmann_orders").update({ adjusting_since: now() })
+    .eq("id", id).eq("status", "po_received").eq("total", o.total).or(unlockedFilter()).select("id").maybeSingle();
+  if (!claimed) return json({ ok: false, error: "ההזמנה השתנתה בינתיים; לרענן ולנסות שוב" }, 409);
+  const fail = async (err: string, mflowTouched: boolean) => {
+    await supabase.from("weizmann_orders").update({ adjusting_since: null, last_error: err, updated_at: now() }).eq("id", id);
+    log.error("adjust.failed", "PO adjustment not applied", { order_id: id, mflow_touched: mflowTouched });
+    if (mflowTouched) {
+      await sendOwnerEmail({
+        subject: "Weizmann order: MFlow quote update needs a look",
+        html: `<p>Order ${esc(id)} (${esc(o.requester_name)}): the quotation update was sent to MFlow but the result does not match (${esc(err)}). The order still shows ${shekel(o.total)}, so the invoice button refuses until MFlow and the order agree.</p>`,
+      });
+    }
+    return json({ ok: false, error: err }, 502);
+  };
+
+  const put = await mflow(`/api/v3/sells/update/${o.mflow_sell_id}`, { method: "PUT", body: built.body });
+  if (!put.ok) return fail(mflowError(put), true);
+  const after = await mflow(`/api/v3/sells/view/${o.mflow_sell_id}`);
+  const sellAfter = after.data?.data?.sell ?? after.data?.data;
+  if (!after.ok || !sellAfter?.id) return fail(`הצעת המחיר נשלחה ל־MFlow אבל לא נקראה אחרי העדכון: ${mflowError(after)}`, true);
+  const mismatch = quoteMatches(sellAfter, a);
+  if (mismatch) return fail(`הצעת המחיר ב־MFlow לא תואמת אחרי העדכון: ${mismatch}`, true);
+  const doc = findDoc(sellAfter, "quotation");
+
+  // Keep every earlier version, so the change can be read back and undone.
+  const history = [...(Array.isArray(o.po_adjustments) ? o.po_adjustments : []), {
+    at: now(), by: userId, po_total: poTotal,
+    before: { items: original, subtotal: Number(o.subtotal), shipping: Number(o.shipping), total: Number(o.total) },
+    after: a,
+  }];
+  const { data: saved } = await supabase.from("weizmann_orders").update({
+    items: a.items, subtotal: a.subtotal, shipping: a.shipping, total: a.total, po_adjustments: history,
+    quote_doc_no: doc?.no ?? o.quote_doc_no, quote_doc_url: doc?.url ?? o.quote_doc_url,
+    adjusting_since: null, last_error: null, updated_at: now(),
+  }).eq("id", id).eq("status", "po_received").select("id").maybeSingle();
+  if (!saved) return fail(`MFlow עודכן ל־${a.total} אבל ההזמנה כבר לא באותו מצב; לבדוק ידנית`, true);
+  log.info("adjust.applied", "order and MFlow quote lowered to the PO", { order_id: id, from: Number(o.total), to: a.total, po_total: poTotal });
+  return json({ ok: true, dry_run: false, ...preview });
+}
+
 // ── staff: tax invoice ──────────────────────────────────────────────────────
 async function handleIssueInvoice(supabase: Supa, log: Logger, body: Record<string, unknown>, userId: string) {
   const id = String(body.order_id ?? "");
+  // The invoice must equal the PO. A smaller PO is settled with adjust_to_po first.
+  const { data: cur } = await supabase.from("weizmann_orders").select("id,status,total,po_id").eq("id", id).maybeSingle();
+  if (!cur || cur.status !== "po_received") return json({ ok: false, error: "order is not ready to invoice" }, 409);
+  const poTotal = await poTotalOf(supabase, cur.po_id);
+  if (poTotalMismatch(poTotal, Number(cur.total))) {
+    log.warn("invoice.po_mismatch", "invoice refused: PO total differs from the order", { order_id: id, po_total: poTotal, total: Number(cur.total) });
+    return json({ ok: false, error: `הסכום בהז״ר (${poTotal}) שונה מההזמנה (${cur.total}). קודם "עדכון לפי הז״ר"` }, 409);
+  }
   const { data: o } = await supabase.from("weizmann_orders")
     .update({ status: "invoicing", updated_at: new Date().toISOString() })
-    .eq("id", id).eq("status", "po_received").select("*").maybeSingle();
+    .eq("id", id).eq("status", "po_received").eq("total", cur.total).or(unlockedFilter()).select("*").maybeSingle();
   if (!o) return json({ ok: false, error: "order is not ready to invoice" }, 409);
   const back = async (err: string) => {
     // Safe to retry: MFlow refuses a second tax invoice on the same sale.
@@ -747,6 +847,7 @@ serve(async (req) => {
       case "assign_po":       res = await handleAssignPo(supabase, log, body); break;
       case "ignore_po":       await supabase.from("weizmann_pos").update({ status: "ignored" }).eq("id", String(body.po_id ?? "")).neq("status", "matched");
                               res = json({ ok: true }); break;
+      case "adjust_to_po":    res = await handleAdjustToPo(supabase, log, body, userId!); break;
       case "issue_invoice":   res = await handleIssueInvoice(supabase, log, body, userId!); break;
       case "mark_invoice_sent": res = await handleMarkInvoiceSent(supabase, log, body, userId!); break;
       case "mark_shipped":    res = await handleMarkShipped(supabase, log, body, userId!); break;

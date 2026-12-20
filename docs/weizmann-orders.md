@@ -15,6 +15,8 @@ The quote and the tax invoice are **real MFlow documents**.
 - A PO is attached to a quote automatically only when it has a PO number, exactly one open quote has the same total,
   and the requester's name is on the PO. Anything else waits for a person.
 - The tax invoice is issued only by a staff click (two-step confirm). MFlow refuses a second tax invoice on the same sale.
+- The tax invoice must equal the PO: `issue_invoice` refuses while the PO total differs from the order by ₪1 or more
+  (rounding like 784.02 vs 784 passes; a PO whose total could not be read is not checked).
 
 ## Flow
 
@@ -25,6 +27,26 @@ The quote and the tax invoice are **real MFlow documents**.
 | 3 | Requester / automatic / staff | The quote email carries a private link (`/weizmann?po=<token>`, one per order) where the requester uploads the PO; it attaches when the PO number is readable and the total equals the quote. POs can also arrive by the Gmail script or staff upload on `/weizmann-orders`, where the matcher also needs the requester's name. Anything unclear is queued for review. |
 | 4 | Staff | "הפקת חשבונית מס" converts the quotation (`PUT /api/v3/sells/update/{id}` with `converting_doc: true, doc_type: tax_invoice`) and adds the PO number to the notes. Then staff open the invoice in MFlow, press "שליחה למייל", and click "נשלחה" on the staff page. |
 | 5 | Staff | Packer enters their name + tracking number → order is `shipped`. |
+
+## PO smaller than the quote
+
+Weizmann sometimes approves fewer units than were quoted (2026-12-20: two Jura filters quoted, the PO paid for one).
+On `/weizmann-orders` such a row shows the PO total in red and, instead of "הפקת חשבונית מס", a button
+**"עדכון לפי הז״ר"**: staff set each quantity to what the PO shows (only lower, at least one line stays),
+press "תצוגה מקדימה", then "לעדכן ב־MFlow".
+
+- Prices stay as quoted: capsules keep ₪16 even below 10 packs (Erez, 2026-12-20).
+- Shipping follows the normal rule: dropping below ₪300 adds the ₪30 line (Erez, 2026-12-20).
+- The new total must equal the PO total (₪1 tolerance), or nothing is written.
+- `adjust_to_po` reads the MFlow quotation and refuses unless its lines, quantities and prices are exactly the order's
+  (so a quote edited by hand in MFlow is never overwritten). It then rewrites the quotation with
+  `PUT /api/v3/sells/update/{id}` (no `converting_doc`: it stays a quotation), reads it back and checks total, lines and shipping.
+  Only then is the order updated. A mismatch leaves the order as it was, emails the owner, and the invoice button keeps refusing.
+- Every earlier version of the order is kept in `weizmann_orders.po_adjustments`; `adjusting_since` is a short lock against
+  issuing the invoice at the same time.
+- **Off switch:** `ops_profile` key `weizmann_po_adjust`. It starts `{"enabled": false}`: the button only previews.
+  Switch on with `{"enabled": true}` for the first real order, with Erez watching.
+- Migration `20261220140000_weizmann_po_adjust.sql`.
 
 Statuses: `pending_confirm → creating_quote → quote_sent → po_received → invoicing → invoiced → shipped` (or `cancelled`, `failed`).
 

@@ -281,3 +281,129 @@ export function matchPo(po: PoFields, open: OpenOrder[]): PoMatch {
   const ok = !!pick && !!po.po_number
   return { order_id: ok ? pick!.id : null, candidates: (named.length ? named : sameTotal).map(o => o.id), notes: ok ? [] : notes }
 }
+
+// ── PO smaller than the quote (Erez, 2026-12-20) ────────────────────────────
+// Weizmann sometimes approves fewer units than were quoted. The tax invoice must
+// equal the PO, so staff lower the quantities to what the PO says, the MFlow
+// quotation is updated to match, and only then is the invoice issued.
+// Prices stay as quoted (capsules keep ₪16 even below 10 packs); shipping is
+// re-applied by the normal rule (₪30 below ₪300).
+
+/** Rounding on POs (784.02 vs 784) is fine; anything ₪1 or more is a different order. */
+export const PO_TOTAL_TOLERANCE = 1
+
+export function poTotalMismatch(poTotal: unknown, orderTotal: number): boolean {
+  if (poTotal == null || poTotal === '') return false
+  const n = Number(poTotal)
+  return Number.isFinite(n) && Math.abs(n - orderTotal) >= PO_TOTAL_TOLERANCE
+}
+
+const itemKey = (product_id: unknown, variation_id: unknown) =>
+  `${Number(product_id)}:${variation_id == null || variation_id === '' ? 'null' : Number(variation_id)}`
+
+export interface Adjusted { items: OrderItem[]; subtotal: number; shipping: number; total: number }
+
+/**
+ * Lower quantities to match the PO. `changes` is [{product_id, variation_id, qty}];
+ * items not listed keep their quantity. Only decreases (qty 0 removes the line),
+ * at least one line must stay, prices are never touched, and the new total must
+ * equal the PO total (within PO_TOTAL_TOLERANCE).
+ */
+export function adjustItems(items: OrderItem[], changes: unknown, poTotal: unknown): { ok: true; value: Adjusted } | { ok: false; error: string } {
+  if (poTotal == null || poTotal === '' || !Number.isFinite(Number(poTotal))) return { ok: false, error: 'סכום הז״ר לא זוהה, אי אפשר להשוות' }
+  if (!Array.isArray(changes) || changes.length === 0 || changes.length > 50) return { ok: false, error: 'לא נשלחו כמויות' }
+  const qty = new Map(items.map(i => [itemKey(i.product_id, i.variation_id), i.qty]))
+  const next = new Map(qty)
+  for (const c of changes) {
+    const r = c as Record<string, unknown>
+    const k = itemKey(r?.product_id, r?.variation_id)
+    const q = Number(r?.qty)
+    if (!qty.has(k)) return { ok: false, error: 'מוצר שלא בהזמנה' }
+    if (!Number.isInteger(q) || q < 0) return { ok: false, error: 'כמות לא תקינה' }
+    if (q > qty.get(k)!) return { ok: false, error: 'אפשר רק להקטין כמויות' }
+    next.set(k, q)
+  }
+  const out = items
+    .map(i => ({ ...i, qty: next.get(itemKey(i.product_id, i.variation_id))! }))
+    .filter(i => i.qty > 0)
+  if (out.length === 0) return { ok: false, error: 'חייב להישאר לפחות מוצר אחד (לביטול יש כפתור ביטול)' }
+  if (!items.some(i => next.get(itemKey(i.product_id, i.variation_id))! < i.qty)) return { ok: false, error: 'לא שונתה אף כמות' }
+  const t = totals(out)
+  if (poTotalMismatch(poTotal, t.total)) return { ok: false, error: `הסכום החדש (${t.total}) לא שווה לסכום בהז״ר (${Number(poTotal)})` }
+  return { ok: true, value: { items: out, ...t } }
+}
+
+/**
+ * PUT /api/v3/sells/update/{id} body that rewrites the quotation (no conversion)
+ * to the adjusted items. Lines are matched to the order by product+variation;
+ * a removed line is left out, a newly needed shipping line has no id. Refuses
+ * when MFlow's lines or prices are not what the order says.
+ */
+export function adjustQuoteBody(sell: Record<string, any>, original: OrderItem[], a: Adjusted, notes: string, now: Date): { ok: true; body: Record<string, unknown> } | { ok: false; error: string } {
+  const lines = Array.isArray(sell?.sell_items) ? sell.sell_items : []
+  const want = new Map(a.items.map(i => [itemKey(i.product_id, i.variation_id), i]))
+  const before = new Map(original.map(i => [itemKey(i.product_id, i.variation_id), i]))
+  const seen = new Set<string>()
+  const out: Record<string, unknown>[] = []
+  let hasShipping = false
+  for (const l of lines as Record<string, any>[]) {
+    const base = {
+      id: l.id, product_id: l.product_id,
+      ...(l.variation_id != null ? { variation_id: l.variation_id } : {}),
+      type: l.type ?? (l.variation_id != null ? 'variable' : 'single'),
+      unit_id: l.unit_id ?? DEFAULT_UNIT_ID, is_tax_inclusive: true, tax_id: l.tax_id ?? DEFAULT_TAX_ID,
+    }
+    if (Number(l.product_id) === SHIPPING_PRODUCT_ID) {
+      if (hasShipping) return { ok: false, error: 'שתי שורות משלוח בהצעה ב־MFlow' }
+      hasShipping = true
+      if (a.shipping > 0) out.push({ ...base, quantity: 1, unit_price: a.shipping })
+      continue
+    }
+    const k = itemKey(l.product_id, l.variation_id)
+    if (seen.has(k)) return { ok: false, error: 'מוצר מופיע פעמיים בהצעה ב־MFlow' }
+    seen.add(k)
+    const was = before.get(k)
+    if (!was) return { ok: false, error: 'בהצעה ב־MFlow יש מוצר שלא בהזמנה' }
+    if (Number(l.quantity) !== was.qty) return { ok: false, error: `ההצעה ב־MFlow שונתה ידנית (${was.name})` }
+    const item = want.get(k)
+    if (!item) continue   // removed to match the PO
+    const price = Number(l.unit_price_inc_tax)
+    if (!(Math.abs(price - item.unit_price) < 0.01)) return { ok: false, error: `המחיר ב־MFlow (${price}) שונה מההזמנה (${item.unit_price}) עבור ${item.name}` }
+    out.push({ ...base, quantity: item.qty, unit_price: item.unit_price })
+  }
+  for (const k of before.keys()) if (!seen.has(k)) return { ok: false, error: 'מוצר מההזמנה חסר בהצעה ב־MFlow' }
+  if (a.shipping > 0 && !hasShipping) {
+    out.push({
+      product_id: SHIPPING_PRODUCT_ID, type: 'single', quantity: 1, unit_id: DEFAULT_UNIT_ID,
+      unit_price: a.shipping, is_tax_inclusive: true, tax_id: DEFAULT_TAX_ID,
+    })
+  }
+  return {
+    ok: true,
+    body: {
+      doc_type: 'quotation',
+      contact_id: WEIZMANN_CONTACT_ID,
+      transaction_date: mflowDate(now),
+      is_draft_request: false,
+      skip_inventory_update: true,
+      final_total: a.total,
+      sell_notes: notes,
+      sell_items: out,
+    },
+  }
+}
+
+/** After the update: MFlow's quotation must carry exactly the adjusted lines and total. */
+export function quoteMatches(sell: Record<string, any>, a: Adjusted): string | null {
+  if (!(Math.abs(Number(sell?.final_total) - a.total) < 0.01)) return `הסכום ב־MFlow (${sell?.final_total}) ≠ ${a.total}`
+  const lines = (Array.isArray(sell?.sell_items) ? sell.sell_items : []) as Record<string, any>[]
+  const goods = lines.filter(l => Number(l.product_id) !== SHIPPING_PRODUCT_ID && Number(l.quantity) > 0)
+  if (goods.length !== a.items.length) return `ב־MFlow ${goods.length} שורות מוצר, בהזמנה ${a.items.length}`
+  for (const i of a.items) {
+    const l = goods.find(g => itemKey(g.product_id, g.variation_id) === itemKey(i.product_id, i.variation_id))
+    if (!l || Number(l.quantity) !== i.qty) return `הכמות של ${i.name} ב־MFlow לא עודכנה`
+  }
+  const ship = lines.filter(l => Number(l.product_id) === SHIPPING_PRODUCT_ID && Number(l.quantity) > 0)
+  if ((a.shipping > 0) !== (ship.length === 1)) return 'שורת המשלוח ב־MFlow לא תואמת'
+  return null
+}
