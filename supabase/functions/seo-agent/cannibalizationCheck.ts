@@ -30,6 +30,7 @@
 // WP_BLOG_POST_USER_NAME + WP_BLOG_POST_PASS. WOO_URL for the base URL.
 
 import type { DynamicExperimentBrief } from './types.ts'
+import { ownedPageConflict, OWNED_PAGE_STATUS } from '../_shared/seo_keyword_owners.ts'
 
 const WP_URL          = (Deno.env.get('WOO_URL') ?? 'https://www.minuto.co.il').replace(/\/+$/, '')
 const WP_USERNAME     = Deno.env.get('WP_BLOG_POST_USER_NAME') ?? ''
@@ -218,10 +219,13 @@ export async function checkKeywordCannibalization(
   keyword: string,
   title: string,
 ): Promise<CannibalizationResult> {
+  // A page the owner named as the keyword's owner (ops_profile
+  // seo_keyword_owners) blocks like a duplicate post, even when WP is down.
+  const owned = await ownedPageConflict(keyword, title, 'writer')
   const { posts, checked, reason } = await fetchCandidatePosts(keyword)
-  if (!checked) return { conflicts: [], checked: false, reason }
+  if (!checked) return owned ? { conflicts: [owned], checked: true } : { conflicts: [], checked: false, reason }
   const conflicts = posts.filter((c) => titleConflicts(c.title, keyword, title))
-  return { conflicts, checked: true }
+  return { conflicts: owned ? [owned, ...conflicts] : conflicts, checked: true }
 }
 
 // PRE-QUEUE gate (mission worker + orchestrator, BEFORE queuing a
@@ -234,8 +238,9 @@ export async function checkCannibalizationForQueue(
   keyword: string,
   title: string,
 ): Promise<CannibalizationResult> {
+  const owned = await ownedPageConflict(keyword, title, 'queue')
   const { posts, checked, reason } = await fetchCandidatePosts(keyword)
-  if (!checked) return { conflicts: [], checked: false, reason }
+  if (!checked) return owned ? { conflicts: [owned], checked: true } : { conflicts: [], checked: false, reason }
   const conflicts = posts.filter((c) => {
     const titleRatio = tokenOverlapRatio(keyword, c.title)
     const slugRatio  = tokenOverlapRatio(keyword, c.slug ?? '')
@@ -244,7 +249,7 @@ export async function checkCannibalizationForQueue(
     const fromTitle  = title ? tokenOverlapRatio(title, c.title) : 0
     return Math.max(titleRatio, slugRatio, fromTitle) >= TOKEN_OVERLAP_MIN
   })
-  return { conflicts, checked: true }
+  return { conflicts: owned ? [owned, ...conflicts] : conflicts, checked: true }
 }
 
 // Pick which remediation to recommend. A LIVE (published) conflict is the
@@ -252,6 +257,7 @@ export async function checkCannibalizationForQueue(
 // draft/pending/future, the duplicate never went live — delete it (and set
 // up a redirect if it ever had a URL) rather than consolidate.
 function recommendationFor(conflicts: CannibalConflict[]): string {
+  if (conflicts.some((c) => c.status === OWNED_PAGE_STATUS)) return 'strengthen the owner page instead of a new post'
   return conflicts.some((c) => c.status === 'publish')
     ? 'consolidate into existing post'
     : 'delete draft and redirect'

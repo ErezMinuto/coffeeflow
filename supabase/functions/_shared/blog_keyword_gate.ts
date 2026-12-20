@@ -16,6 +16,7 @@
 // post on the same keyword; refreshing the existing post is proposed as advice.
 
 import { normalizeForMatch, type CannibalizationResult } from '../seo-agent/cannibalizationCheck.ts'
+import { OWNED_PAGE_STATUS } from './seo_keyword_owners.ts'
 
 export type ResearchSource = 'search_console' | 'google_ads'
 
@@ -77,6 +78,10 @@ export function cannibalVerdict(result: CannibalizationResult, rankingPage?: str
     return { block: true, conflicts: [], reason: `could not verify cannibalization (${result.reason ?? 'check did not run'}); refusing rather than risking a duplicate post` }
   }
   const conflicts = result.conflicts.map(c => ({ title: c.title, link: c.link, status: c.status }))
+  const owner = conflicts.find(c => c.status === OWNED_PAGE_STATUS)
+  if (owner) {
+    return { block: true, conflicts, reason: `${owner.link} is the owner's chosen page for this keyword (ops_profile seo_keyword_owners); a new post would compete with it. Propose strengthening that page as advice (action_type "none") instead` }
+  }
   if (conflicts.length > 0) {
     return { block: true, conflicts, reason: `existing post(s) already cover this keyword: ${conflicts.map(c => `"${c.title}" (${c.status}) ${c.link}`).join('; ')}. Propose refreshing that post as advice (action_type "none") instead` }
   }
