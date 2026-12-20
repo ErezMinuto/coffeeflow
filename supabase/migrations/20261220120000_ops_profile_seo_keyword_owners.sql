@@ -50,3 +50,13 @@ VALUES ('seo_keyword_owners',
         }$json$::jsonb,
         'SEO keyword owners: the page that should rank for each important term. The cannibalization gate refuses a new blog post whose keyword equals an owned keyword or variant (mode enforce), only logs it (dry_run), or ignores the list (off). Edit mode or owners here; no deploy needed.')
 ON CONFLICT (key) DO NOTHING;
+
+-- Blog writer kill switch (owner, 2026-12-20): stop writing blog posts until the
+-- September-December posts are reviewed. Read by seo-worker-writer before it
+-- claims a task; while paused, queued tasks stay pending. Resume by setting
+-- value.paused to false.
+INSERT INTO public.ops_profile (key, value, description)
+VALUES ('seo_blog_writer',
+        '{"paused": true, "since": "2026-12-20", "why": "owner: review the agent posts written since September before writing more"}'::jsonb,
+        'Blog writer kill switch. paused=true: seo-worker-writer writes nothing and queued text_generation tasks stay pending. Set paused=false to resume.')
+ON CONFLICT (key) DO NOTHING;

@@ -74,6 +74,20 @@ serve(runLogged('seo-worker-writer', async (req: Request, log): Promise<Response
 
   const supabase = createSupabase()
 
+  // Kill switch (ops_profile seo_blog_writer.paused, owner 2026-12-20): while
+  // paused no blog post is written, whatever queued the task. Tasks stay
+  // pending and resume when paused is set to false. A failed read counts as
+  // paused (writing is never urgent); a missing row counts as not paused.
+  {
+    const { data: sw, error: swErr } = await supabase
+      .from('ops_profile').select('value').eq('key', 'seo_blog_writer').maybeSingle()
+    const paused = swErr ? true : (sw?.value as { paused?: unknown } | null)?.paused === true
+    if (paused) {
+      log.info('writer.paused', swErr ? `ops_profile read failed (${swErr.message}); not writing` : 'seo_blog_writer.paused is true; not writing')
+      return jsonResponse({ processed: 0, worker_id: workerId, paused: true, run_id: log.runId })
+    }
+  }
+
   // ── 1. Claim a task ────────────────────────────────────────────────────
   let task: SeoTaskRow | null
   try {
