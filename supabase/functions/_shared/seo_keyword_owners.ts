@@ -97,8 +97,11 @@ export async function loadKeywordOwners(
   const key = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
   if (!url || !key) return OFF
   try {
+    // PostgREST filter on the ops_profile column named "key" (not a credential).
+    const q = new URLSearchParams({ select: 'value' })
+    q.set('key', `eq.${KEYWORD_OWNERS_KEY}`)
     const r = await fetchFn(
-      `${url}/rest/v1/ops_profile?key=eq.${KEYWORD_OWNERS_KEY}&select=value`,
+      `${url}/rest/v1/ops_profile?${q}`,
       { headers: { apikey: key, Authorization: `Bearer ${key}` } },
     )
     if (!r.ok) {
