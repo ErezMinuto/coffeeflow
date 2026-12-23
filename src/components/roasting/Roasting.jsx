@@ -6,11 +6,12 @@ import { blendedWeightLoss } from '../../lib/utils';
 import { notifyTeamIfWaiting } from '../../lib/telegram';
 import {
   Flame, Sprout, List, ClipboardCheck, Search, Pencil, Trash2, ArrowLeft, ArrowRight,
-  FileChartLine, X, Plus, Minus, CircleCheck, LoaderCircle,
+  FileChartLine, X, Plus, Minus, CircleCheck, LoaderCircle, Lightbulb,
 } from 'lucide-react';
 import RoastingList from './RoastingList';
 import { PageHeader, Kpi } from '../shared/ui';
 import { reservedBagsByProduct, storeStock } from '../../lib/reservedStock';
+import { buildReview, totalTimeOf, mmss } from './roastReview';
 
 const ROAST_LEVEL_LABELS = { none: '', light: 'לייט', medium: 'מדיום' };
 
@@ -19,7 +20,7 @@ const Icon = ({ d: Glyph, size = 16, className }) => <Glyph size={size} classNam
 const RI = {
   fire: Flame, leaf: Sprout, list: List, check: ClipboardCheck, search: Search, edit: Pencil,
   trash: Trash2, arrow: ArrowLeft, back: ArrowRight, chart: FileChartLine, x: X,
-  plus: Plus, minus: Minus, ok: CircleCheck, loading: LoaderCircle,
+  plus: Plus, minus: Minus, ok: CircleCheck, loading: LoaderCircle, review: Lightbulb,
 };
 
 export default function Roasting() {
@@ -50,6 +51,7 @@ export default function Roasting() {
 
   // Artisan — profiles imported from the roastery, waiting to be attached
   const [uploadingFor, setUploadingFor] = useState(null); // roast id with an upload in flight
+  const [reviewingId, setReviewingId] = useState(null); // roast whose review is open
   const fileInputRef  = useRef(null);
   const uploadTarget  = useRef(null);                     // roast the picked file belongs to
 
@@ -114,6 +116,12 @@ export default function Roasting() {
     if (!d) return '—';
     const m = Math.floor(d.sec / 60), ss = Math.round(d.sec % 60);
     return `${m}:${String(ss).padStart(2, '0')} · ${d.dtr.toFixed(0)}%`;
+  };
+
+  /** Total roast time, CHARGE to DROP, as m:ss (from the Artisan file). */
+  const totalLabel = (roastId) => {
+    const sec = totalTimeOf(artisanByRoast.get(roastId));
+    return sec == null ? '—' : mmss(sec);
   };
 
   const pickArtisanFile = (roast) => {
@@ -821,6 +829,7 @@ export default function Roasting() {
                     <th className="c" title="טמפרטורת הטענה (ET) מ-Artisan">הטענה</th>
                     <th className="c" title="טמפרטורת סיום (BT) מ-Artisan">סיום</th>
                     <th className="c" title="זמן פיתוח מהפיצוח הראשון עד הסיום, ואחוזו מזמן הקלייה">פיתוח</th>
+                    <th className="c" title="זמן הקלייה מההטענה (CHARGE) עד הסיום (DROP), מ-Artisan">זמן קלייה</th>
                     <th className="c">תאריך</th><th className="c">פעולות</th>
                   </tr>
                 </thead>
@@ -853,9 +862,16 @@ export default function Roasting() {
                         <td className="c rnum">{temp(roast.charge_et)}</td>
                         <td className="c rnum">{temp(roast.drop_bt)}</td>
                         <td className="c rnum">{devLabel(roast.id)}</td>
+                        <td className="c rnum">{totalLabel(roast.id)}</td>
                         <td className="c rnum rdate">{new Date(roast.date).toLocaleDateString('he-IL')}</td>
                         <td className="c">
                           <div className="racts">
+                            {artisanFor(roast.id) && (
+                              <button className="rico" title="סקירה והמלצות" aria-label={`סקירת הקלייה של ${name}`}
+                                onClick={() => setReviewingId(roast.id)}>
+                                <Icon d={RI.review} />
+                              </button>
+                            )}
                             <button
                               className={`rico${roast.artisan_uuid ? ' has-artisan' : ''}`}
                               title={roast.artisan_uuid ? 'החלפת קובץ Artisan' : 'טעינת קובץ Artisan'}
@@ -884,6 +900,70 @@ export default function Roasting() {
           </>
         )}
       </div>
+
+      {/* Review drawer: curve findings from the upload + comparison with earlier roasts */}
+      {reviewingId != null && (() => {
+        const roast = data.roasts.find(r => r.id === reviewingId);
+        const profile = artisanFor(reviewingId);
+        if (!roast || !profile) return null;
+        const rv = buildReview(roast, profile, data.roasts, artisanFor);
+        const m = rv.metrics;
+        const itemName = roast.roast_profile_id
+          ? (getProfileById(roast.roast_profile_id)?.name || 'פרופיל לא ידוע')
+          : (getOriginById(roast.origin_id)?.name || 'זן לא ידוע');
+        return (
+          <>
+            <div className="rdrawer-overlay" onClick={() => setReviewingId(null)} />
+            <aside className="rdrawer" role="dialog" aria-modal="true" aria-label="סקירת קלייה">
+              <div className="rdh">
+                <div className="rdh-ico"><Icon d={RI.review} size={18} /></div>
+                <div>
+                  <h2>סקירה והמלצות</h2>
+                  <p>{[itemName, roast.batch_number, new Date(roast.date).toLocaleDateString('he-IL')].filter(Boolean).join(' · ')}</p>
+                </div>
+                <button className="rico rdx" onClick={() => setReviewingId(null)} aria-label="סגירה"><Icon d={RI.x} /></button>
+              </div>
+              <div className="rdb">
+                <div className="rartisan-readings">
+                  <div className="rar-grid">
+                    <div><span>זמן קלייה</span><b>{mmss(m.total_time)}</b></div>
+                    <div><span>הטענה ET</span><b>{temp(m.charge_et)}</b></div>
+                    <div><span>ייבוש</span><b>{mmss(m.dry_time)}{m.dry_pct != null ? ` · ${m.dry_pct.toFixed(0)}%` : ''}</b></div>
+                    <div><span>פיצוח ראשון</span><b>{mmss(m.fc_time)} · {temp(m.fc_bt)}</b></div>
+                    <div><span>פיתוח</span><b>{mmss(m.dev_time)}{m.dev_pct != null ? ` · ${m.dev_pct.toFixed(0)}%` : ''}</b></div>
+                    <div><span>סיום BT</span><b>{temp(m.drop_bt)}</b></div>
+                    {rv.rorFc != null && <div><span>RoR בפיצוח</span><b>{rv.rorFc.toFixed(1)}°/דק'</b></div>}
+                  </div>
+                </div>
+
+                <div className="rrv-note">
+                  {rv.baselineCount > 0
+                    ? `בהשוואה ל-${rv.baselineCount} הקליות הקודמות של ${itemName}.`
+                    : `אין עדיין קליות קודמות של ${itemName} עם קובץ Artisan להשוואה.`}
+                  {!rv.hasCurveReview && ' בדיקת העקומה (RoR, אזעקות) נעשית בטעינת הקובץ: הקובץ הזה נטען לפניה, אפשר לטעון אותו שוב.'}
+                </div>
+
+                {rv.items.length === 0 ? (
+                  <div className="rrv-ok"><Icon d={RI.ok} /> לא נמצאו בעיות.</div>
+                ) : (
+                  <ul className="rrv-list">
+                    {rv.items.map((it, i) => (
+                      <li key={i} className={`rrv-item ${it.severity}`}>
+                        <div className="rrv-text">{it.text}</div>
+                        {it.suggest && <div className="rrv-sug">המלצה: {it.suggest}</div>}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <div className="rrv-foot">המלצות בלבד: שום דבר לא שונה.</div>
+              </div>
+              <div className="rdf">
+                <button className="btn" onClick={() => setReviewingId(null)}>סגירה</button>
+              </div>
+            </aside>
+          </>
+        );
+      })()}
 
       {/* Edit drawer */}
       {editingRoast && (

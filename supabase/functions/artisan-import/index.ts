@@ -10,7 +10,10 @@
 //             so the browser cannot parse it — it sends the bytes as read.
 //
 // Writes the charge/drop readings onto that roast and keeps the full profile
-// in `artisan_profiles`. Never touches weights, stock, origin or date: those
+// in `artisan_profiles`. While the whole curve is in hand (it is not stored),
+// it also reviews the roast (_shared/roast_review.ts) into
+// `artisan_profiles.review`; the Roasting page's review button shows it. A
+// review that fails never fails the upload. Never touches weights, stock, origin or date: those
 // are the roaster's numbers, and rewriting them would move real inventory.
 //
 // Deploy:
@@ -20,7 +23,8 @@ import { serve }        from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.116.0";
 import { createLogger } from "../_shared/logger.ts";
 import { isStaff }      from "../_shared/role_caller.ts";
-import { parseArtisanFile, ArtisanParseError } from "../_shared/artisan.ts";
+import { readArtisanFile, parseProfile, ArtisanParseError } from "../_shared/artisan.ts";
+import { reviewRoast, type Review } from "../_shared/roast_review.ts";
 
 const SUPA_URL = Deno.env.get("SUPABASE_URL")              ?? "";
 const SUPA_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
@@ -90,8 +94,10 @@ serve(async (req) => {
 
   // ── read the file ────────────────────────────────────────────────────────
   let parsed;
+  let raw: unknown;
   try {
-    parsed = parseArtisanFile(content, filename);
+    raw = readArtisanFile(content, filename);
+    parsed = parseProfile(raw);
   } catch (e) {
     const code = e instanceof ArtisanParseError ? e.code : "parse_failed";
     const message = e instanceof Error ? e.message : String(e);
@@ -147,6 +153,22 @@ serve(async (req) => {
       .single();
     if (upsertErr) throw new Error(`storing the profile failed: ${upsertErr.message}`);
 
+    // ── review the curve (suggestions only; never blocks the upload) ──────
+    // Written on its own, after the profile: if the review column is not
+    // there yet, or the review throws, the import still succeeds. A re-upload
+    // with no usable curve clears an old review rather than keep a stale one.
+    let review: Review | null = null;
+    try {
+      review = reviewRoast(raw);
+    } catch (e) {
+      log.warn("review.failed", "the curve review threw; stored without one", { roast_id: roastId }, e);
+    }
+    const { error: reviewErr } = await supabase
+      .from("artisan_profiles").update({ review }).eq("id", profile.id);
+    if (reviewErr) {
+      log.warn("review.not_stored", `review not stored: ${reviewErr.message}`, { roast_id: roastId });
+    }
+
     // ── put the readings on the roast ──────────────────────────────────────
     const { error: applyErr } = await supabase
       .from("roasts")
@@ -176,6 +198,7 @@ serve(async (req) => {
       charge_et: parsed.charge_et, charge_bt: parsed.charge_bt,
       drop_et:   parsed.drop_et,   drop_bt:   parsed.drop_bt,
       total_time_sec: parsed.total_time_sec,
+      review_findings: review ? review.findings.length : null,
       run_id: log.runId,
     });
 
