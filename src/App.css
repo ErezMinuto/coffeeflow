@@ -1008,6 +1008,17 @@ td.end, th.end { text-align: left; }
 .rar-empty { font-size: 13px; line-height: 1.5; color: var(--r-mut); }
 .rar-title .btn { margin-inline-start: auto; }
 
+/* Roast review drawer */
+.rrv-note { margin: 14px 0 10px; font-size: 12.5px; line-height: 1.5; color: var(--r-mut); }
+.rrv-ok { display: flex; align-items: center; gap: 6px; font-size: 13.5px; color: var(--r-ok); }
+.rrv-ok svg { width: 16px; height: 16px; }
+.rrv-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.rrv-item { padding: 10px 12px; border: 1px solid var(--r-border); border-radius: var(--radius-sm); background: var(--r-surface-2); }
+.rrv-item.warn { background: var(--r-warn-bg); border-color: var(--r-warn-dot); }
+.rrv-text { font-size: 13.5px; line-height: 1.5; color: var(--r-ink); }
+.rrv-sug { margin-top: 6px; font-size: 13px; line-height: 1.5; color: var(--r-ink-2); }
+.rrv-foot { margin-top: 14px; font-size: 12px; color: var(--r-fnt); }
+
 /* List view (RoastingList): pick what to roast today */
 .rl-bar { display: flex; justify-content: flex-end; margin-bottom: 16px; }
 .rl-intro { color: var(--r-mut); margin-bottom: 20px; }

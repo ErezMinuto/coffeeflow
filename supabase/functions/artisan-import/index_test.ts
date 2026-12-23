@@ -32,6 +32,9 @@ let roasts: Roast[] = [];
 let profiles: Array<Record<string, any>> = [];
 let nextProfileId = 1;
 const patches: { table: string; body: any }[] = [];
+// Set to make the review write fail the way PostgREST does before the
+// migration that adds the column has run.
+let reviewColumnMissing = false;
 
 function reset() {
   roasts = [{
@@ -42,6 +45,7 @@ function reset() {
   profiles = [];
   nextProfileId = 1;
   patches.length = 0;
+  reviewColumnMissing = false;
 }
 
 function applyFilters<T extends Record<string, any>>(rows: T[], params: URLSearchParams): T[] {
@@ -100,6 +104,14 @@ const db = Deno.serve({ port: PORT_DB, onListen: () => {} }, async (req) => {
       const hit = applyFilters(roasts, params);
       for (const r of hit) Object.assign(r, body);
       return json(hit.map(r => ({ id: r.id })));
+    }
+    if (table === 'artisan_profiles') {
+      if (reviewColumnMissing && 'review' in body) {
+        return json({ code: 'PGRST204', message: "Could not find the 'review' column of 'artisan_profiles'" }, 400);
+      }
+      const hit = applyFilters(profiles, params);
+      for (const p of hit) Object.assign(p, body);
+      return json(hit.map(p => ({ id: p.id })));
     }
     return json([]);
   }
@@ -275,6 +287,47 @@ const upload = (roast_id: unknown, content: string, filename = 'roast.alog') =>
 
   reset();
   check('nothing was written by any refused upload', profiles.length === 0 && roasts[0].artisan_uuid === null);
+}
+
+// ── the curve review (artisan_profiles.review) ─────────────────────────────
+{
+  // A roast sampled every 4 s: 5 preheat samples, CHARGE at sample 5, BT falls
+  // to a turning point at 1:20, then rises with RoR easing from 15 to 5 C/min;
+  // FCs at 13:00, DROP at 16:00, then 10 samples of the empty drum cooling.
+  const charge = 5, n = charge + 241 + 10;
+  const tx = Array.from({ length: n }, (_, i) => i * 4);
+  const bt = tx.map((_, i) => {
+    const s = (i - charge) * 4;
+    if (s < 0) return 175;
+    if (s <= 80) return 180 - s * 1.4;
+    const u = Math.min(s, 960) - 80;
+    const v = 68 + (15 * u - 5 * u * u / 880) / 60;
+    return s <= 960 ? v : v - (s - 960) * 0.5;   // after DROP: falling fast
+  });
+  const et = tx.map(() => 200);
+  const curve = {
+    timex: `[${tx.join(', ')}]`, temp1: `[${et.join(', ')}]`, temp2: `[${bt.map(v => v.toFixed(2)).join(', ')}]`,
+    timeindex: `[${charge}, ${charge + 120}, ${charge + 195}, 0, 0, 0, ${charge + 240}, 0]`,
+  };
+
+  reset();
+  const r = await upload(501, alog(curve));
+  const review = profiles[0]?.review;
+  check('a file with a curve gets a review on its profile', review && review.v === 1 && Array.isArray(review.findings),
+    JSON.stringify(review));
+  check('a smooth roast has no findings', review?.findings.length === 0, JSON.stringify(review?.findings));
+  check('the response says how many findings', r.body.review_findings === 0, JSON.stringify(r.body));
+  check('the curve itself is still not stored', !('timex' in profiles[0].meta) && !('review' in profiles[0].meta));
+
+  reset();
+  await upload(501, alog());
+  check('a file without a usable curve stores review null', profiles[0].review === null, JSON.stringify(profiles[0].review));
+
+  reset();
+  reviewColumnMissing = true;
+  const noColumn = await upload(501, alog(curve));
+  check('the upload still succeeds when the review cannot be stored',
+    noColumn.status === 200 && noColumn.body.ok === true && roasts[0].charge_et === 195, JSON.stringify(noColumn.body));
 }
 
 // ── °F roastery ─────────────────────────────────────────────────────────────
