@@ -9,6 +9,9 @@
 //     or same origin), made here from the `computed` block every uploaded
 //     profile keeps, so it works for roasts uploaded before the review existed.
 //
+// Color: the roast's color_reading against its item's target_color (lower =
+// darker), with a drop-temperature suggestion sized from the item's own history.
+//
 // Ported from the roastery's own tool (ErezMinuto/roaster-vnc,
 // roastervnc/review.py). Suggestions only: nothing here writes anything.
 
@@ -32,6 +35,18 @@ const LABELS = {
   drop_bt:    ['BT בסיום', 'C'],
   total_time: ['זמן קלייה', 't'],
 };
+
+// Color: within this many points of the target is on target.
+export const COLOR_TOL = 1.5;
+// Points of color per degree of drop BT when the item's history cannot say
+// (Dark/Cerrado, November: 204-205 gave ~64, 207-208 gave ~61).
+export const DEFAULT_COLOR_PER_C = 2;
+// The history's estimate is used only within these bounds (a darker roast at a
+// higher drop: the slope is negative).
+const SLOPE_MIN = -6, SLOPE_MAX = -0.5;
+const COLOR_HISTORY = 20;
+// Change the drop by at most this much per roast, then read the next color.
+const MAX_STEP_C = 2;
 
 const SLIDER_HE = { burner: 'מבער', air: 'אוויר', drum: 'תוף', damper: 'מדף' };
 
@@ -151,6 +166,86 @@ export function compareWithBaseline(m, base) {
   return out;
 }
 
+// ── color ───────────────────────────────────────────────────────────────────
+
+const num = (v) => {
+  const n = Number(v);
+  return v != null && v !== '' && Number.isFinite(n) ? n : null;
+};
+
+/**
+ * How color moves with drop BT for this item: least-squares slope (points per
+ * °C) over the earlier roasts that have both. Null when there are fewer than
+ * 5 or the slope is steeper than believable; {flat: true} when drop BT has
+ * barely moved this item's color (or moved it the wrong way).
+ */
+export function colorSlope(roast, roasts, profileFor) {
+  const key = itemKey(roast);
+  const at = whenOf(roast, profileFor(roast.id));
+  if (!key || at == null) return null;
+  const pts = [];
+  for (const r of roasts || []) {
+    if (r.id === roast.id || itemKey(r) !== key) continue;
+    const p = profileFor(r.id);
+    const t = whenOf(r, p);
+    const c = num(r.color_reading);
+    const bt = pos(p?.computed?.DROP_BT) ?? pos(r.drop_bt);
+    if (t == null || t >= at || c == null || bt == null) continue;
+    pts.push({ t, x: bt, y: c });
+  }
+  pts.sort((a, b) => a.t - b.t);
+  const use = pts.slice(-COLOR_HISTORY);
+  if (use.length < 5) return null;
+  const mx = use.reduce((a, p) => a + p.x, 0) / use.length;
+  const my = use.reduce((a, p) => a + p.y, 0) / use.length;
+  let sxy = 0, sxx = 0;
+  for (const p of use) { sxy += (p.x - mx) * (p.y - my); sxx += (p.x - mx) ** 2; }
+  if (!sxx) return null;
+  const slope = sxy / sxx;
+  if (slope > SLOPE_MAX) return { slope, n: use.length, flat: true };
+  return slope >= SLOPE_MIN ? { slope, n: use.length, flat: false } : null;
+}
+
+/**
+ * The color remark, or null when the roast has no color reading.
+ *   target  the item's target_color (null = not set)
+ */
+export function colorRemark(roast, m, target, slopeInfo) {
+  const color = num(roast?.color_reading);
+  if (color == null) return null;
+  const tgt = num(target);
+  if (tgt == null) {
+    return { kind: 'color', severity: 'info', text: `הצבע ${color}. לא הוגדר יעד צבע לפריט הזה.`,
+             suggest: 'להגדיר יעד צבע למטה, כדי שהסקירה תשווה אליו.' };
+  }
+  const diff = color - tgt;
+  if (Math.abs(diff) <= COLOR_TOL) {
+    return { kind: 'color', severity: 'ok', text: `הצבע ${color}, היעד ${tgt}: ביעד.`, suggest: null };
+  }
+  const darker = diff < 0;   // lower number = darker
+  const text = `הצבע ${color}, היעד ${tgt}: ${darker ? 'כהה' : 'בהיר'} מהיעד ב-${Math.abs(diff).toFixed(1)}.`;
+  const fit = slopeInfo && !slopeInfo.flat ? slopeInfo : null;
+  const perC = fit ? fit.slope : -DEFAULT_COLOR_PER_C;
+  let step = Math.round(((tgt - color) / perC) * 2) / 2;   // °C of drop BT
+  step = Math.max(-MAX_STEP_C, Math.min(MAX_STEP_C, step));
+  const basis = fit
+    ? `לפי ${fit.n} קליות קודמות, כל מעלה בסיום משנה את הצבע בכ-${Math.abs(fit.slope).toFixed(1)}`
+    : `הערכה: כ-${DEFAULT_COLOR_PER_C} נקודות צבע לכל מעלה בסיום`;
+  let suggest;
+  if (!step) {
+    suggest = 'הפער קטן מחצי מעלה בסיום: לבדוק קודם את זמן הפיתוח ואת הקירור.';
+  } else {
+    const dir = step < 0 ? 'נמוך' : 'גבוה';
+    const to = m?.drop_bt != null ? ` (BT ${(m.drop_bt + step).toFixed(1)} במקום ${m.drop_bt.toFixed(1)})` : '';
+    suggest = `לסיים בערך ${Math.abs(step)} מעלות ${dir} יותר${to}, ולבדוק את הצבע בקלייה הבאה (לכל היותר ${MAX_STEP_C} מעלות בכל פעם). ${basis}.`;
+  }
+  if (slopeInfo?.flat) {
+    suggest += ` לתשומת לב: ב-${slopeInfo.n} הקליות הקודמות טמפ' הסיום כמעט לא שינתה את הצבע, כך שכדאי לבדוק קודם את זמן הפיתוח ואת הקירור.`;
+  }
+  suggest += ' אם הפולים לא נפלטו ולא התקררו מיד, הצבע כהה יותר גם בלי קשר לטמפרטורה.';
+  return { kind: 'color', severity: 'warn', text, suggest };
+}
+
 // ── the text ────────────────────────────────────────────────────────────────
 
 const cutText = (c) =>
@@ -240,13 +335,16 @@ function baselineAdvice(m, diffs, review) {
  *   profile    its artisan_profiles row (or null)
  *   roasts     all roasts (for the comparison)
  *   profileFor roast id -> artisan_profiles row
+ *   targetColor the item's target_color, or null
  */
-export function buildReview(roast, profile, roasts, profileFor) {
+export function buildReview(roast, profile, roasts, profileFor, targetColor = null) {
   const m = metricsOf(profile?.computed);
   const review = profile?.review || null;
   const base = baselineFor(roast, roasts, profileFor);
   const diffs = compareWithBaseline(m, base);
   const items = [];
+  const color = colorRemark(roast, m, targetColor, colorSlope(roast, roasts, profileFor));
+  if (color) items.push(color);
   for (const f of review?.findings || []) {
     const d = describeFinding(f);
     if (d) items.push({ kind: f.kind, ...d });
@@ -261,6 +359,8 @@ export function buildReview(roast, profile, roasts, profileFor) {
   for (const a of baselineAdvice(m, diffs, review)) items.push({ kind: 'advice', ...a });
   return {
     metrics: m,
+    color: num(roast?.color_reading),
+    targetColor: num(targetColor),
     rorFc: review?.ror_fc ?? null,
     hasCurveReview: !!review,
     baselineCount: base.length,

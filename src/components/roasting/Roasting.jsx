@@ -52,6 +52,8 @@ export default function Roasting() {
   // Artisan — profiles imported from the roastery, waiting to be attached
   const [uploadingFor, setUploadingFor] = useState(null); // roast id with an upload in flight
   const [reviewingId, setReviewingId] = useState(null); // roast whose review is open
+  const [targetDraft, setTargetDraft] = useState(null); // target color being typed (null = untouched)
+  const [savingTarget, setSavingTarget] = useState(false);
   const fileInputRef  = useRef(null);
   const uploadTarget  = useRef(null);                     // roast the picked file belongs to
 
@@ -868,7 +870,7 @@ export default function Roasting() {
                           <div className="racts">
                             {artisanFor(roast.id) && (
                               <button className="rico" title="סקירה והמלצות" aria-label={`סקירת הקלייה של ${name}`}
-                                onClick={() => setReviewingId(roast.id)}>
+                                onClick={() => { setTargetDraft(null); setReviewingId(roast.id); }}>
                                 <Icon d={RI.review} />
                               </button>
                             )}
@@ -906,11 +908,31 @@ export default function Roasting() {
         const roast = data.roasts.find(r => r.id === reviewingId);
         const profile = artisanFor(reviewingId);
         if (!roast || !profile) return null;
-        const rv = buildReview(roast, profile, data.roasts, artisanFor);
+        // The item the target color belongs to: the roast profile, or the origin.
+        const item = roast.roast_profile_id ? getProfileById(roast.roast_profile_id) : getOriginById(roast.origin_id);
+        const itemDb = roast.roast_profile_id ? roastProfilesDb : originsDb;
+        const rv = buildReview(roast, profile, data.roasts, artisanFor, item?.target_color ?? null);
         const m = rv.metrics;
-        const itemName = roast.roast_profile_id
-          ? (getProfileById(roast.roast_profile_id)?.name || 'פרופיל לא ידוע')
-          : (getOriginById(roast.origin_id)?.name || 'זן לא ידוע');
+        const itemName = item?.name || (roast.roast_profile_id ? 'פרופיל לא ידוע' : 'זן לא ידוע');
+        const draft = targetDraft ?? (item?.target_color != null ? String(item.target_color) : '');
+        const draftNum = draft.trim() === '' ? null : Number(draft);
+        const draftOk = draftNum === null || (Number.isFinite(draftNum) && draftNum > 0 && draftNum < 200);
+        const saveTarget = async () => {
+          if (!item || !draftOk || savingTarget) return;
+          setSavingTarget(true);
+          try {
+            // An update that row-level security filters out returns no row, not an error.
+            const row = await itemDb.update(item.id, { target_color: draftNum });
+            if (!row) throw new Error('no row updated');
+            setTargetDraft(null);
+            showToast(draftNum === null ? `יעד הצבע של ${itemName} נמחק` : `יעד הצבע של ${itemName}: ${draftNum}`);
+          } catch (err) {
+            console.error('Saving target color failed:', err);
+            showToast('שמירת יעד הצבע נכשלה', 'error');
+          } finally {
+            setSavingTarget(false);
+          }
+        };
         return (
           <>
             <div className="rdrawer-overlay" onClick={() => setReviewingId(null)} />
@@ -927,6 +949,7 @@ export default function Roasting() {
                 <div className="rartisan-readings">
                   <div className="rar-grid">
                     <div><span>זמן קלייה</span><b>{mmss(m.total_time)}</b></div>
+                    <div><span>צבע</span><b>{rv.color != null ? rv.color : '—'}{rv.targetColor != null ? ` · יעד ${rv.targetColor}` : ''}</b></div>
                     <div><span>הטענה ET</span><b>{temp(m.charge_et)}</b></div>
                     <div><span>ייבוש</span><b>{mmss(m.dry_time)}{m.dry_pct != null ? ` · ${m.dry_pct.toFixed(0)}%` : ''}</b></div>
                     <div><span>פיצוח ראשון</span><b>{mmss(m.fc_time)} · {temp(m.fc_bt)}</b></div>
@@ -955,7 +978,21 @@ export default function Roasting() {
                     ))}
                   </ul>
                 )}
-                <div className="rrv-foot">המלצות בלבד: שום דבר לא שונה.</div>
+                {item && (
+                  <div className="rrv-target">
+                    <label htmlFor="rrv-target-input">יעד צבע ל{itemName}</label>
+                    <div className="rrv-target-row">
+                      <input id="rrv-target-input" type="number" step="0.1" inputMode="decimal" placeholder="למשל 61"
+                        value={draft} onChange={e => setTargetDraft(e.target.value)} aria-invalid={!draftOk} />
+                      <button className="btn sm" onClick={saveTarget}
+                        disabled={!draftOk || savingTarget || targetDraft === null}>
+                        {savingTarget ? 'בשמירה…' : 'שמירה'}
+                      </button>
+                    </div>
+                    <div className="rrv-target-sub">נשמר על {roast.roast_profile_id ? 'הפרופיל' : 'הזן'}, לכל הקליות שלו. מספר נמוך יותר = כהה יותר.</div>
+                  </div>
+                )}
+                <div className="rrv-foot">ההמלצות לא משנות שום דבר בקלייה עצמה.</div>
               </div>
               <div className="rdf">
                 <button className="btn" onClick={() => setReviewingId(null)}>סגירה</button>

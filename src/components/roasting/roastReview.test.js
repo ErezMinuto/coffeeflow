@@ -4,7 +4,7 @@
 
 import {
   mmss, metricsOf, totalTimeOf, itemKey, baselineFor, compareWithBaseline,
-  describeFinding, buildReview,
+  describeFinding, buildReview, colorSlope, colorRemark, DEFAULT_COLOR_PER_C,
 } from './roastReview';
 
 const computed = (over = {}) => ({
@@ -140,5 +140,72 @@ describe('finding text', () => {
     expect(gaps.text).toContain('לא ידוע');
     expect(describeFinding({ kind: 'alarm_late', row: 1, slider: 'drum', value: '67', source: 'BT', temp: 30,
       from: 'START', met_t: 0, late_s: 328 }).text).toContain('תוף');
+  });
+});
+
+describe('color against the target', () => {
+  // Origin 7: earlier roasts where each degree of drop BT darkens by 1.5 points.
+  const hist = [203, 204, 205, 206, 207, 208].map((bt, i) => ({
+    id: 100 + i, origin_id: 7, date: `2026-11-0${i + 1}T10:00:00Z`, color_reading: 64 - 1.5 * (bt - 204), drop_bt: bt,
+  }));
+  const today = { id: 200, origin_id: 7, date: '2026-12-23T10:00:00Z', color_reading: 54, drop_bt: 204 };
+  const roasts = [...hist, today];
+  const profiles = new Map(roasts.map(r => [r.id, { roast_id: r.id, roasted_at: r.date, computed: computed({ DROP_BT: r.drop_bt }) }]));
+  const profileFor = (id) => profiles.get(id) || null;
+  const m = metricsOf(profileFor(200).computed);
+
+  test('the slope comes from the same item\'s earlier roasts', () => {
+    const s = colorSlope(today, roasts, profileFor);
+    expect(s.n).toBe(6);
+    expect(Math.round(s.slope * 10) / 10).toBe(-1.5);
+  });
+
+  test('fewer than 5 earlier roasts with a color: no slope', () => {
+    expect(colorSlope(today, [...hist.slice(0, 4), today], profileFor)).toBeNull();
+  });
+
+  test('too dark: drop lower, by the history\'s slope', () => {
+    const r = colorRemark(today, m, 61, colorSlope(today, roasts, profileFor));
+    expect(r.severity).toBe('warn');
+    expect(r.text).toContain('כהה');
+    // 7 points darker at 1.5 per degree = 4.7 degrees, capped at 2 per roast
+    expect(r.suggest).toContain('2 מעלות נמוך');
+    expect(r.suggest).toContain('BT 202.0 במקום 204.0');
+    expect(r.suggest).toContain('לפי 6 קליות');
+  });
+
+  test('too light, no history: drop higher, by the default slope', () => {
+    const r = colorRemark({ color_reading: 65 }, m, 61, null);
+    expect(r.text).toContain('בהיר');
+    expect(r.suggest).toContain(`${4 / DEFAULT_COLOR_PER_C} מעלות גבוה`);
+    expect(r.suggest).not.toContain('לתשומת לב');
+    expect(r.suggest).toContain('הערכה');
+  });
+
+  test('when drop BT barely moved the color, the default is used and it says so', () => {
+    const flat = hist.map(r => ({ ...r, color_reading: 62 + (r.id % 2) * 0.4 }));
+    const all = [...flat, today];
+    const s = colorSlope(today, all, profileFor);
+    expect(s.flat).toBe(true);
+    const r = colorRemark(today, m, 61, s);
+    expect(r.suggest).toContain('הערכה');
+    expect(r.suggest).toContain('כמעט לא שינתה את הצבע');
+  });
+
+  test('on target, no target, no color', () => {
+    expect(colorRemark({ color_reading: 61.8 }, m, 61, null).severity).toBe('ok');
+    const none = colorRemark({ color_reading: 58 }, m, null, null);
+    expect(none.severity).toBe('info');
+    expect(none.text).toContain('לא הוגדר יעד');
+    expect(colorRemark({ color_reading: null }, m, 61, null)).toBeNull();
+    expect(colorRemark({ color_reading: '' }, m, 61, null)).toBeNull();
+  });
+
+  test('the color remark comes first in the review, with the target in the summary', () => {
+    const r = buildReview(today, profileFor(200), roasts, profileFor, 61);
+    expect(r.items[0].kind).toBe('color');
+    expect(r.color).toBe(54);
+    expect(r.targetColor).toBe(61);
+    expect(`${r.items[0].text} ${r.items[0].suggest}`).not.toMatch(/—|undefined|NaN/);
   });
 });
