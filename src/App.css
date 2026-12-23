@@ -1017,6 +1017,13 @@ td.end, th.end { text-align: left; }
 .rrv-item.warn { background: var(--r-warn-bg); border-color: var(--r-warn-dot); }
 .rrv-text { font-size: 13.5px; line-height: 1.5; color: var(--r-ink); }
 .rrv-sug { margin-top: 6px; font-size: 13px; line-height: 1.5; color: var(--r-ink-2); }
+.rrv-item.ok { border-color: var(--r-ok); }
+.rrv-target { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--r-border); }
+.rrv-target label { display: block; font-size: 13px; font-weight: 500; color: var(--r-ink-2); margin-bottom: 6px; }
+.rrv-target-row { display: flex; gap: 8px; }
+.rrv-target-row input { flex: 1; min-width: 0; }
+.rrv-target-row input[aria-invalid="true"] { border-color: var(--r-crit); }
+.rrv-target-sub { margin-top: 6px; font-size: 12px; color: var(--r-mut); }
 .rrv-foot { margin-top: 14px; font-size: 12px; color: var(--r-fnt); }
 
 /* List view (RoastingList): pick what to roast today */
