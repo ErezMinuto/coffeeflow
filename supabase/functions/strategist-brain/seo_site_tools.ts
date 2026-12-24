@@ -12,6 +12,7 @@ import {
   cleanFaq, readPost, readProduct, readProductStatus, readRedirect, readSeoMeta, readTermDescription, siteEnv, type SeoMeta, type SiteEnv,
 } from '../_shared/site_io.ts'
 import { pageKey } from './seo_audit_analysis.ts'
+import { CHANGED_PAGE_RULE, isChangedTarget, readChangedPages } from './changed_pages.ts'
 import {
   CATEGORY_TEXT_WORDS, classifyUrl, cleanCategoryText, insertLink, proposalReason, seoProblems, visibleWords, hasWideDash, WIDE_DASH_RULE, PRODUCT_TEXT_WORDS, SHORT_TEXT_WORDS, faqProblems, numbersNotInCatalog, PRICE_IN_TEXT, PRICE_RULE,
   appendSection, carryOverSection, mergeEvidence, categoryTextShapeProblems, guidePageTextProblems, pageGuideWords, GUIDE_MIN_WORDS, CATEGORY_INTRO_WORDS } from './seo_site_logic.ts'
@@ -57,7 +58,8 @@ type Db = { from(table: string): any }
 
 /**
  * Refuses when switched off, when the batch would take this run over its cap,
- * or when a proposal for any of the targets is already waiting. The whole
+ * when a proposal for any of the targets is already waiting, or when any of
+ * the pages was already changed (changed_pages.ts). The whole
  * batch is checked at once, so several proposals filed by one call count
  * together against the cap.
  */
@@ -69,6 +71,13 @@ export async function gate(supabase: Db, ctx: Ctx, targets: Array<{ target_type:
   for (const t of targets) {
     const { data: open } = await supabase.from('site_change_log').select('id').eq('target_type', t.target_type).eq('target_id', t.target_id).in('status', ['proposed', 'queued']).limit(1)
     if (open?.length) return `a change for this ${t.target_type} is already waiting (for approval or for the weekly release: ${open[0].id}); do not file another`
+  }
+  try {
+    const changed = await readChangedPages(supabase)
+    const hit = targets.find((t) => isChangedTarget(changed, t.target_type, t.target_id))
+    if (hit) return `${hit.target_type} ${hit.target_id}: ${CHANGED_PAGE_RULE}`
+  } catch (e) {
+    return `could not check which pages were already changed (${e instanceof Error ? e.message : String(e)}), so nothing is filed`
   }
   return null
 }
@@ -271,6 +280,11 @@ async function proposeMerge(supabase: SupabaseClient, ctx: Ctx, input: Record<st
   if ('error' in winner) return { error: `keep_url: ${winner.error}` }
   if (loser.kind !== 'post') return { error: 'retire_url must be a blog post: products and categories are never merged away (variants of a product are real products)' }
   if (loser.id === winner.id && loser.kind === winner.kind) return { error: 'retire_url and keep_url are the same page' }
+  // A merge is a recommendation about both pages, even when only one is edited.
+  const changed = await readChangedPages(supabase)
+  for (const [name, p] of [['retire_url', loser], ['keep_url', winner]] as const) {
+    if (isChangedTarget(changed, p.kind === 'category' ? 'term_description' : 'post_content', p.id)) return { error: `${name}: ${CHANGED_PAGE_RULE}` }
+  }
 
   // Proof: the latest 28-day window of Search Console per search + page.
   const { data: ends } = await supabase.from('gsc_query_page').select('period_end').eq('period_days', 28).order('period_end', { ascending: false }).limit(1)
@@ -373,7 +387,12 @@ export const SEO_SITE_TOOL_DEFS = [
 
 export async function dispatchSeoSiteTool(supabase: SupabaseClient, ctx: Ctx, name: string, input: Record<string, unknown>): Promise<unknown | undefined> {
   switch (name) {
-    case 'read_site_fields':      return await readSiteFields(input as { url?: string })
+    case 'read_site_fields': {
+      const out = await readSiteFields(input as { url?: string })
+      if ('error' in out) return out
+      const changed = await readChangedPages(supabase)
+      return isChangedTarget(changed, out.type === 'category' ? 'term_description' : 'post_content', out.id) ? { ...out, already_changed: true, rule: CHANGED_PAGE_RULE } : out
+    }
     case 'propose_site_change':   return await proposeSiteChange(supabase, ctx, input)
     case 'propose_internal_link': return await proposeInternalLink(supabase, ctx, input)
     case 'propose_merge':         return await proposeMerge(supabase, ctx, input)

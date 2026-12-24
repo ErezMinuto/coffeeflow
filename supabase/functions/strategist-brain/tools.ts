@@ -36,6 +36,7 @@ import { fetchMinutoCoffeeCatalog } from '../seo-agent/services/cmsApi.ts'
 import { checkBlogProducts } from '../_shared/blog_products.ts'
 import { sendOwnerEmail, OWNER_EMAIL } from '../_shared/email.ts'
 import { SEO_AUDIT_TOOL_DEFS, dispatchSeoAuditTool } from './seo_audit_tools.ts'
+import { editAdviceProblems, readChangedPages, withoutChangedPages, type ChangedPages } from './changed_pages.ts'
 import { SEO_SITE_TOOL_DEFS, dispatchSeoSiteTool } from './seo_site_tools.ts'
 import { AUDIT_AREAS, AUDIT_AREA_KEYS, normaliseSeoAudit, type CoverageRow, type SeoAudit, type Signal } from './seo_audit_analysis.ts'
 
@@ -517,6 +518,16 @@ async function handleConcludeBrief(
   if (!audit.ok) {
     return { result: { error: `conclude_brief NOT saved — seo_audit: ${audit.problems.join(' ; ')}. Fix and call conclude_brief again.`, areas: AUDIT_AREAS } }
   }
+  // Owner rule: nothing is recommended for a page that was already changed.
+  let changedPages: ChangedPages
+  try { changedPages = await readChangedPages(supabase) } catch (e) {
+    return { result: { error: `conclude_brief NOT saved — could not check which pages were already changed (${e instanceof Error ? e.message : String(e)}). Call conclude_brief again.` } }
+  }
+  audit.audit.findings = withoutChangedPages(audit.audit.findings, changedPages)
+  const adviceProblems = editAdviceProblems(input.recommendations ?? [], changedPages)
+  if (adviceProblems.length) {
+    return { result: { error: `conclude_brief NOT saved — ${adviceProblems.join(' ; ')}. Fix and call conclude_brief again.` } }
+  }
   input.seo_audit = audit.audit
 
   // Blog recommendations must name real catalog products before anything is
@@ -827,6 +838,7 @@ export const BRAIN_TOOLS: BrainToolDefinition[] = [
             properties: {
               title: { type: 'string' },
               rationale: { type: 'string' },
+              page_url: { type: 'string', description: 'required when the advice is to edit an existing page of ours: its full minuto.co.il address. A page that was already changed is refused.' },
               action_type: { type: 'string', enum: ['email_campaign', 'content_blog', 'content_ig', 'ad_meta', 'ad_google', 'none'], description: 'what the executor will draft: an email-campaign draft, a blog draft, an IG draft, a PAUSED Meta ad, a PAUSED Google Search ad, or none (pure advice). Ads are only ever created PAUSED; Erez alone activates them. Check active_paid_campaigns first: do not duplicate or overlap a running campaign (to scale a winner, recommend it as advice with action_type none).' },
               action_params: { type: 'object', description: 'draft inputs. email_campaign: {target_segment (an RFM segment from customer_segments.by_segment), reachable_opted_in (the opted_in_reachable of that segment, copied from the data), angle, products[], subject_he}; the title or rationale states the reachable count. conclude_brief checks the segment, reachable_opted_in, every customer count in the text and the audience description against the segment data, and refuses a segment below ops_profile.strategist_loop.min_email_reachable opted-in customers. content_blog (NEVER about health: owner rule, conclude_brief refuses it): {keyword (EXACTLY a keyword returned by get_keyword_research), research {source: search_console|google_ads, keyword (same keyword)}, topic, key_points[], why_now, products[] (1+ EXACT names from the Minuto coffee lineup; products[0] is the banner bag — conclude_brief rejects any other name and returns the lineup)}. content_ig: {caption_he (written FIRST), hashtags[], media_type(feed_image|story), aspect(feed_square|story), shot_type (from the shot menu, picked for the caption), shot_slots {moment, product_name (bag shots only), drink (finished_drink only)}, scene_brief (optional context)}. ad_meta: {product (EXACT lineup name; its real bag photo is the ad image), angle, audience, daily_budget_ils (<=100), duration_days, objective?}. ad_google (Search only): {keywords[] (grounded in search terms / Search Console), product (EXACT lineup name) or landing_url (minuto.co.il), angle, daily_budget_ils (<=100), duration_days}. Max 2 ad recommendations per brief.' },
               success_metric: {

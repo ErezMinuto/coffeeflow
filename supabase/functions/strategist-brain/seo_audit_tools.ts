@@ -4,6 +4,7 @@
 // analysis in seo_audit_analysis.ts. Read-only.
 
 import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.116.0'
+import { isChangedTarget, readChangedPages } from './changed_pages.ts'
 import { visibleWords } from './seo_site_logic.ts'
 import { selectAll } from '../_shared/select_all.ts'
 import {
@@ -80,15 +81,17 @@ async function paidClicks(supabase: SupabaseClient, end: string | null): Promise
   return out
 }
 
-/** Products the weekly run may improve next (see productPagesToImprove). Best effort: [] on error. */
+/** Products the weekly run may improve next (see productPagesToImprove), never one that was already changed. Best effort: [] on error. */
 async function productCandidates(supabase: SupabaseClient, cur: readonly QpRow[]) {
   try {
-    const since = new Date(Date.now() - 60 * 864e5).toISOString()
-    const [products, changed] = await Promise.all([
+    const [products, changed, open] = await Promise.all([
       selectAll<{ woo_id: number; name: string; permalink: string | null; description: string | null; stock_status: string | null; catalog_visibility: string | null }>((from, to) => supabase.from('woo_products').select('woo_id, name, permalink, description, stock_status, catalog_visibility').order('woo_id').range(from, to), { label: 'woo_products candidates' }),
-      selectAll<{ target_id: number }>((from, to) => supabase.from('site_change_log').select('target_id').in('target_type', ['product_description', 'product_faq']).neq('status', 'rejected').gte('created_at', since).order('created_at').range(from, to), { label: 'recent product changes' }),
+      readChangedPages(supabase),
+      selectAll<{ target_id: number }>((from, to) => supabase.from('site_change_log').select('target_id').in('target_type', ['product_description', 'product_faq']).eq('status', 'proposed').order('id').range(from, to), { label: 'waiting product proposals' }),
     ])
-    return productPagesToImprove(products, clicksByPage(cur), new Set(changed.map((r) => Number(r.target_id))))
+    const waiting = new Set(open.map((r) => Number(r.target_id)))
+    const skip = new Set(products.map((p) => Number(p.woo_id)).filter((id) => waiting.has(id) || isChangedTarget(changed, 'product_description', id)))
+    return productPagesToImprove(products, clicksByPage(cur), skip)
   } catch { return [] }
 }
 
