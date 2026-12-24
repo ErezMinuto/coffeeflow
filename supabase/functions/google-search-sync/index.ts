@@ -21,6 +21,11 @@
  *   { "mode": "inspect", "urls": ["https://www.minuto.co.il/...", ...] }
  *       Google's index status per URL (URL Inspection API, max 60) → gsc_url_inspection
  *
+ * And one read-only mode for the dashboard's category phrase report (writes
+ * nothing, no language model; see category_report.ts):
+ *   { "mode": "category_report" }                      → the shop's categories
+ *   { "mode": "category_report", "category_id": 379 }  → the report for one category
+ *
  * Secrets: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
  * (uses same oauth_tokens row as google-sync — same refresh token, different scope)
  */
@@ -28,6 +33,8 @@
 import { serve } from 'https://deno.land/std@0.168.0/http/server.ts'
 import { forbidden, hasRole } from '../_shared/role_caller.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.116.0'
+import { categoryReport, listCategories } from './category_report.ts'
+import { fetchKeywordVolumes } from './keyword_planner.ts'
 import {
   chunk, cleanInspectUrls, forEachGscPage, queryPageWindow, syncWindow, toDbRows, toInspectionRow, toQueryPageRows, upsertInBatches,
   type GscApiRow, type GscDbRow,
@@ -54,6 +61,28 @@ async function refreshGoogleToken(refreshToken: string): Promise<string> {
   return data.access_token
 }
 
+// deno-lint-ignore no-explicit-any
+async function handleCategoryReport(supabase: any, categoryId: unknown): Promise<Response> {
+  const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { ...CORS, 'Content-Type': 'application/json' } })
+  const site = (Deno.env.get('GOOGLE_SITE_URL') || 'https://www.minuto.co.il').replace(/\/+$/, '')
+  try {
+    if (categoryId == null) return reply({ categories: await listCategories(site) })
+    if (!Number.isInteger(categoryId) || (categoryId as number) < 1) return reply({ error: 'category_id must be a positive whole number' }, 400)
+    return reply(await categoryReport(supabase, site, categoryId as number, async (phrases, seeds) => {
+      const developerToken = Deno.env.get('GOOGLE_DEVELOPER_TOKEN')
+      const customerId = Deno.env.get('GOOGLE_CUSTOMER_ID')
+      if (!developerToken || !customerId) throw new Error('Google Ads is not configured')
+      const { data: tokenRow } = await supabase.from('oauth_tokens').select('refresh_token').eq('platform', 'google').single()
+      if (!tokenRow) throw new Error('Google not connected')
+      return await fetchKeywordVolumes({ accessToken: await refreshGoogleToken(tokenRow.refresh_token), developerToken, customerId }, phrases, seeds)
+    }))
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    console.error('Category report error:', msg)
+    return reply({ error: msg }, 500)
+  }
+}
+
 serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS })
   // verify_jwt is off, so the caller is checked here. Callers: an admin from dashboard Settings and auto-sync.yml (service key).
@@ -68,6 +97,7 @@ serve(async (req) => {
   let records = 0
 
   const body = await req.json().catch(() => ({})) as Record<string, unknown>
+  if (body.mode === 'category_report') return await handleCategoryReport(supabase, body.category_id)
   const mode = body.mode === 'query_page' || body.mode === 'inspect' ? body.mode : 'daily'
   const win = mode === 'daily' ? syncWindow(body) : mode === 'query_page' ? queryPageWindow(body.window) : { startDate: '', endDate: '' }
   if ('error' in win) {

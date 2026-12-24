@@ -12,6 +12,7 @@ import { MetaCallback, GoogleCallback } from './pages/OAuthCallback'
 import MarketingPage from './pages/Marketing'
 import UnifiedPlanPage from './pages/UnifiedPlan'
 import GoogleOrganicPage from './pages/GoogleOrganic'
+import CategoryPhrasesPage from './pages/CategoryPhrases'
 import SeoAgentPage from './pages/admin/SeoAgent'
 import ReelsPage from './pages/Reels'
 import { AppProvider } from './lib/context'
@@ -137,6 +138,7 @@ export default function App() {
             <Route path="/meta"            element={<Page name="Meta אורגני"><MetaOrganicPage /></Page>} />
             <Route path="/ads"             element={<Page name="Meta Ads"><MetaAdsPage /></Page>} />
             <Route path="/google-organic"  element={<Page name="Google אורגני"><GoogleOrganicPage /></Page>} />
+            <Route path="/category-phrases" element={<Page name="ביטויים לפי קטגוריה"><CategoryPhrasesPage /></Page>} />
             <Route path="/plan"            element={<Page name="תוכנית שיווק"><UnifiedPlanPage /></Page>} />
             <Route path="/marketing"       element={<Page name="מחולל מיילים"><MarketingPage /></Page>} />
             <Route path="/reels"           element={<Page name="רילס מוצרים"><ReelsPage /></Page>} />

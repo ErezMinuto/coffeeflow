@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { NavLink } from 'react-router-dom'
-import { Mail, Settings, Sparkles, Target, Film, X } from 'lucide-react'
+import { Mail, Search, Settings, Sparkles, Target, Film, X } from 'lucide-react'
 import { UserButton } from '@clerk/clerk-react'
 
 // Meta Ads / Instagram / Google Organic are tabs inside the
@@ -8,6 +8,7 @@ import { UserButton } from '@clerk/clerk-react'
 // just no longer top-level nav items).
 const NAV = [
   { to: '/plan',            icon: Target,   label: 'שיווק' },
+  { to: '/category-phrases', icon: Search,  label: 'ביטויים לפי קטגוריה' },
   { to: '/admin/seo-agent', icon: Sparkles, label: 'סוכן אורגני' },
   { to: '/reels',           icon: Film,     label: 'רילס מוצרים' },
   { to: '/marketing',       icon: Mail,     label: 'מחולל מיילים' },
