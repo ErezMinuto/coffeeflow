@@ -19,6 +19,8 @@ function fakeDb(opts: { value?: unknown; filed?: number; pending?: Array<[string
         eq: (k: string, v: unknown) => { filters[k] = v; return q },
         in: (k: string, v: unknown) => { filters[k] = v; return q },
         limit: () => q,
+        order: () => q,
+        range: async () => ({ data: [], error: null }), // no page was changed before (changed_pages_test.ts covers the lock)
         maybeSingle: async () => ({ data: table === 'ops_profile' && opts.value !== undefined ? { value: opts.value } : null }),
         then: (resolve: (v: unknown) => void) => {
           if (table === 'site_change_log' && 'requested_by' in filters) return resolve({ count: opts.filed ?? 0 })

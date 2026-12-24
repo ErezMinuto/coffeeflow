@@ -843,8 +843,8 @@ export interface ProductPageCandidate { url: string; name: string; description_w
 /**
  * Products worth a better description and FAQ, most search demand first:
  * visible in the shop, in stock, under 200 words of description, at least 20
- * Google impressions in 28 days, and no description or FAQ change applied,
- * queued or waiting in the last 60 days.
+ * Google impressions in 28 days, and not in recentlyChanged (the caller passes
+ * every product that was ever changed or has a proposal waiting).
  */
 export function productPagesToImprove(
   products: ReadonlyArray<{ woo_id: number; name: string; permalink: string | null; description: string | null; stock_status: string | null; catalog_visibility: string | null }>,
