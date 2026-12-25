@@ -3,6 +3,7 @@ import {
   buildOutboundMessages,
   formatCatalog,
   hmacSha256Hex,
+  isClearlyOtherCoffee,
   maskWaId,
   parseEchoes,
   parseBotReply,
@@ -205,4 +206,23 @@ Deno.test('buildOutboundMessages: link → cta_url button, buttons suppressed', 
   // Too long for an interactive body: the link is appended as text instead.
   const long = buildOutboundMessages('1', { text: 'x '.repeat(700), buttons: [], link: 'https://minuto.co.il/p/x' })
   assert(long.at(-1)!.text.endsWith('https://minuto.co.il/p/x'))
+})
+
+Deno.test('isClearlyOtherCoffee: other coffee yes, black coffee or mixed no', () => {
+  for (const t of ['היי, איזה קפה מתאים למכונת אספרסו ביתית?', 'יש לכם קפוצ׳ינו?', 'espresso beans?', 'קפסולות לנספרסו']) {
+    assert(isClearlyOtherCoffee(t), t)
+  }
+  for (const t of ['היי, מחפש קפה שחור לפינג׳אן', 'לא אספרסו, קפה שחור', 'אשמח לפרטים', 'חזק ושוקולדי', 'אחר']) {
+    assert(!isClearlyOtherCoffee(t), t)
+  }
+})
+
+Deno.test('parseBotReply: off_topic sends nothing, even with text or a link', () => {
+  const url = 'https://www.minuto.co.il/product/x/'
+  for (const raw of ['{"off_topic":true,"text":""}', `{"off_topic":true,"text":"היי","buttons":["א"],"link":"${url}"}`]) {
+    const r = parseBotReply(raw, [url])
+    assertEquals(r, { text: '', buttons: [], link: null, offTopic: true })
+    assertEquals(buildOutboundMessages('972500000000', r), [])
+  }
+  assertEquals(parseBotReply('{"off_topic":false,"text":"היי"}').offTopic, undefined)
 })

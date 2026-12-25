@@ -164,6 +164,25 @@ export function maskWaId(waId: string): string {
   return waId.length <= 4 ? '****' : `${'*'.repeat(waId.length - 4)}${waId.slice(-4)}`
 }
 
+// ── Black coffee only ───────────────────────────────────────────────────────
+// Erez, 2026-12-25: this is a black coffee bot. When a customer asks for
+// anything else (it answered an espresso machine question with the finjan
+// script), it sends nothing and leaves the chat to the team. The model makes
+// that call through `off_topic`; this check settles the obvious cases without
+// it. A message that also mentions black coffee is left to the model.
+
+const OTHER_COFFEE = /אספרסו|אקספרסו|espresso|expresso|קפוצ'?ינו|קפה הפוך|cappuccino|לאטה|latte|מקיאטו|macchiato|קפסול|capsule|נספרסו/i
+const BLACK_COFFEE = /שחור|טורקי|תורכי|בוץ|פינג'?אן|black coffee|turkish/i
+
+export function isClearlyOtherCoffee(text: string): boolean {
+  const t = text.replace(/[׳’‘`]/g, "'")
+  return OTHER_COFFEE.test(t) && !BLACK_COFFEE.test(t)
+}
+
+/** msg_type of the marker row that records "left to the team". Nothing was
+ *  sent to the customer; body is null, so it never enters the history. */
+export const HANDOFF_MSG_TYPE = 'handoff'
+
 // ── Conversation → Gemini ───────────────────────────────────────────────────
 
 export interface StoredMessage {
@@ -250,6 +269,7 @@ export interface BotReply {
   text: string
   buttons: string[]
   link?: string | null          // a catalog permalink, sent as a link button
+  offTopic?: boolean            // not about black coffee: send nothing, leave it to the team
   rejectedLink?: string         // what the model offered that is NOT in the catalog (logged, never sent)
 }
 
@@ -282,6 +302,11 @@ export function parseBotReply(raw: string, allowedLinks: string[] = []): BotRepl
   const trimmed = raw.trim()
   try {
     const j = JSON.parse(trimmed)
+    // Before the text check: an off-topic answer normally has empty text, and
+    // must never fall through to the plain-text path below.
+    if (j && typeof j === 'object' && j.off_topic === true) {
+      return { text: '', buttons: [], link: null, offTopic: true }
+    }
     if (j && typeof j === 'object' && typeof j.text === 'string' && j.text.trim()) {
       const reply: BotReply = { text: j.text.trim(), buttons: sanitizeButtons(j.buttons), link: null }
       const offered = typeof j.link === 'string' ? j.link.trim() : ''

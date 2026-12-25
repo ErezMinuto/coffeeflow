@@ -20,6 +20,11 @@
 // from the app (an smb_message_echoes webhook), the chat is the human's: the
 // bot never replies there again.
 //
+// BLACK COFFEE ONLY. A lead who asks for anything else (espresso, machines, …)
+// gets no answer: the bot leaves a 'handoff' marker row and stays silent in
+// that chat until the customer arrives from an ad again. Test phones are
+// silenced for that one message only, so testing can go on.
+//
 // TIMING. Meta retries a webhook that does not answer 200 promptly, so the
 // handler acknowledges at once and replies in EdgeRuntime.waitUntil. Retries
 // that still arrive are dropped by the unique wa_message_id in
@@ -36,6 +41,8 @@ import { createLogger, type Logger } from '../_shared/logger.ts'
 import {
   buildOutboundMessages,
   formatCatalog,
+  HANDOFF_MSG_TYPE,
+  isClearlyOtherCoffee,
   isOffBrand,
   maskWaId,
   MINUTO_COFFEE_CATEGORIES,
@@ -226,7 +233,7 @@ async function handleOne(sb: SupabaseClient, m: InboundMessage, log: Logger): Pr
       referral: m.referral,
       run_id: log.runId,
     }, { onConflict: 'wa_message_id', ignoreDuplicates: true })
-    .select('id')
+    .select('id, created_at')
   if (claimErr) {
     log.error('db.claim', 'could not store inbound message', { who }, claimErr)
     return false
@@ -239,7 +246,13 @@ async function handleOne(sb: SupabaseClient, m: InboundMessage, log: Logger): Pr
 
   if (await humanOwnsSafe(sb, m.waId, log)) return false
 
+  const claimedAt = String(claimed[0].created_at)
+  const before = await handoffState(sb, m.waId, log)
+  if (before.silent) return false
+
   if (!m.text) return await send(sb, m.waId, { text: UNSUPPORTED_TYPE_REPLY, buttons: [] }, log)
+
+  if (isClearlyOtherCoffee(m.text)) return await leaveToTeam(sb, m, claimedAt, log)
 
   const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString()
   const { count } = await sb
@@ -253,7 +266,7 @@ async function handleOne(sb: SupabaseClient, m: InboundMessage, log: Logger): Pr
 
   let reply: BotReply
   try {
-    const [history, catalog] = await Promise.all([loadHistory(sb, m.waId), loadCatalog(sb)])
+    const [history, catalog] = await Promise.all([loadHistory(sb, m.waId, before.handoffAt), loadCatalog(sb)])
     const links = catalog.map(p => p.permalink).filter((u): u is string => !!u)
     reply = await askGemini(buildSystemPrompt(formatCatalog(catalog)), history, log, links)
     if (reply.rejectedLink) {
@@ -263,8 +276,11 @@ async function handleOne(sb: SupabaseClient, m: InboundMessage, log: Logger): Pr
     log.error('reply.fail', 'could not generate a reply', { who }, err)
     reply = { text: ERROR_REPLY, buttons: [] }
   }
-  // A team member may have jumped in while Gemini was writing.
+  if (reply.offTopic) return await leaveToTeam(sb, m, claimedAt, log)
+  // A team member may have jumped in while Gemini was writing, or another
+  // message from the same customer may have handed the chat over.
   if (await humanOwnsSafe(sb, m.waId, log)) return false
+  if ((await handoffState(sb, m.waId, log)).silent) return false
   return await send(sb, m.waId, reply, log)
 }
 
@@ -279,14 +295,66 @@ async function humanOwnsSafe(sb: SupabaseClient, waId: string, log: Logger): Pro
   return true
 }
 
-async function loadHistory(sb: SupabaseClient, waId: string): Promise<StoredMessage[]> {
-  const since = new Date(Date.now() - HISTORY_DAYS * 24 * 3600 * 1000).toISOString()
+/** Not about black coffee: send nothing and mark the chat as the team's. The
+ *  marker carries the inbound message's own time, so an ad click that arrives
+ *  while Gemini is still thinking counts as later and reopens the chat. */
+async function leaveToTeam(sb: SupabaseClient, m: InboundMessage, claimedAt: string, log: Logger): Promise<false> {
+  const who = maskWaId(m.waId)
+  const { error } = await sb.from('whatsapp_messages').insert({
+    wa_message_id: `handoff-${m.waMessageId}`,
+    wa_id: m.waId,
+    direction: 'out',
+    msg_type: HANDOFF_MSG_TYPE,
+    body: null,
+    run_id: log.runId,
+    created_at: claimedAt,
+  })
+  if (error) log.error('db.handoff', 'could not mark the chat as left to the team', { who }, error)
+  log.info('msg.off_topic', 'not about black coffee, leaving it to the team', { who })
+  return false
+}
+
+/** Was this chat left to the team, and is it still? A later ad click reopens
+ *  it. Fails toward silence, like humanOwnsSafe. `handoffAt` is also where the
+ *  history restarts, so an old espresso question cannot silence a new chat. */
+async function handoffState(sb: SupabaseClient, waId: string, log: Logger): Promise<{ silent: boolean; handoffAt: string | null }> {
+  const who = maskWaId(waId)
   const { data, error } = await sb
+    .from('whatsapp_messages')
+    .select('created_at')
+    .eq('wa_id', waId).eq('direction', 'out').eq('msg_type', HANDOFF_MSG_TYPE)
+    .order('created_at', { ascending: false })
+    .limit(1)
+  if (error) {
+    log.error('db.handoff', 'handoff check failed, not replying', { who }, error)
+    return { silent: true, handoffAt: null }
+  }
+  const handoffAt = data?.[0]?.created_at ? String(data[0].created_at) : null
+  if (!handoffAt || TEST_WA_IDS.has(waId)) return { silent: false, handoffAt }
+
+  const { count, error: refErr } = await sb
+    .from('whatsapp_messages')
+    .select('id', { count: 'exact', head: true })
+    .eq('wa_id', waId).eq('direction', 'in').not('referral', 'is', null).gt('created_at', handoffAt)
+  if (refErr) {
+    log.error('db.handoff', 'handoff check failed, not replying', { who }, refErr)
+    return { silent: true, handoffAt }
+  }
+  const silent = (count ?? 0) === 0
+  if (silent) log.info('msg.handed_off', 'chat was left to the team, bot stays silent', { who })
+  return { silent, handoffAt }
+}
+
+async function loadHistory(sb: SupabaseClient, waId: string, after: string | null): Promise<StoredMessage[]> {
+  const since = new Date(Date.now() - HISTORY_DAYS * 24 * 3600 * 1000).toISOString()
+  let query = sb
     .from('whatsapp_messages')
     .select('direction, body')
     .eq('wa_id', waId)
     .gte('created_at', since)
     .not('body', 'is', null)
+  if (after) query = query.gt('created_at', after)
+  const { data, error } = await query
     .order('created_at', { ascending: false })
     .limit(HISTORY_LIMIT)
   if (error) throw new Error(`history: ${error.message}`)
@@ -315,11 +383,13 @@ async function askGemini(system: string, history: StoredMessage[], log: Logger, 
     responseSchema: {
       type: 'OBJECT',
       properties: {
+        off_topic: { type: 'BOOLEAN' },
         text: { type: 'STRING' },
         buttons: { type: 'ARRAY', items: { type: 'STRING' } },
         link: { type: 'STRING' },
       },
-      required: ['text'],
+      required: ['off_topic', 'text'],
+      propertyOrdering: ['off_topic', 'text', 'buttons', 'link'],
     },
   }
   // 2.5 models think by default and spend the output budget on it; a chat
