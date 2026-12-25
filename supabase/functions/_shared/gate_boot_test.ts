@@ -136,6 +136,7 @@ export const GATES: Record<string, { cases: Case[]; preflight?: boolean; env?: R
       { name: '?action=confirm-opening-followup', path: '?action=confirm-opening-followup', body: {}, allow: SERVICE_ONLY },
       { name: '?action=onboard', path: '?action=onboard', body: {}, allow: SERVICE_ONLY },
       { name: '?action=diagnose', path: '?action=diagnose', body: {}, allow: SERVICE_ONLY },
+      { name: '?action=direct-message', path: '?action=direct-message', body: { employee_id: 1, name: 'x', text: 'x' }, allow: SERVICE_ONLY },
       { name: 'Telegram webhook, no secret configured', body: { message: { chat: { id: 1 }, text: 'hi' } }, allow: [] },
     ],
   },

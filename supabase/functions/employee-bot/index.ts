@@ -16,6 +16,9 @@
  * ?action=task-done-notify  → tell the creator a task was ticked on the page (page, staff)
  * ?action=task-reminders    → daily cron: re-send every open task that's due/overdue
  * Private "משימות" → the sender's open tasks; "mtask:<id>" button → mark done
+ *
+ * ?action=direct-message    → plain-text DM to one employee, with the attendance
+ *   keyboard (service key only; previews unless send:true; see direct_message.ts)
  */
 
 import { serve }        from "https://deno.land/std@0.168.0/http/server.ts";
@@ -26,6 +29,7 @@ import {
   parseCancelCallback, parseTaskCallback, parseTaskMessage, stripCandidateName,
   TASK_CANCEL_PREFIX, TASK_HELP_TEXT, type TaskMessageKind, type TaskRow,
 } from "./manager_tasks.ts";
+import { parseDirectMessage, refuseRecipient, sendDirectMessage } from "./direct_message.ts";
 import { runLogged } from "../_shared/run_logged.ts";
 import { claudeBody, claudeHeaders, claudeText } from "../_shared/claude.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.116.0";
@@ -914,6 +918,26 @@ async function handleTaskNotify(req: Request) {
     return jsonRes({ ok: false, sent: 0, failed: 1, reason: "send failed" });
   }
   return jsonRes({ ok: true, sent: 1 });
+}
+
+// ?action=direct-message  { employee_id, name, text, send } — one DM to one
+// employee. Without send:true it only reports whether the message could go out.
+async function handleDirectMessage(req: Request) {
+  const dm = parseDirectMessage(await req.json().catch(() => null));
+  if ("error" in dm) return jsonRes({ ok: false, sent: 0, reason: dm.error }, 400);
+
+  const { data: emp, error } = await supabase
+    .from("employees").select("id, name, active, telegram_id").eq("id", dm.employeeId).maybeSingle();
+  if (error) return jsonRes({ ok: false, sent: 0, reason: "employee lookup failed" }, 500);
+  const refused = refuseRecipient(emp, dm.name);
+  if (refused) return jsonRes({ ok: false, sent: 0, reason: refused }, 409);
+  if (!BOT_TOKEN) return jsonRes({ ok: false, sent: 0, reason: "bot token not set" }, 500);
+  if (!dm.send) return jsonRes({ ok: true, sent: 0, dry_run: true, reason: "preview" });
+
+  const result = await sendDirectMessage({
+    token: BOT_TOKEN, chatId: String(emp!.telegram_id), text: dm.text, keyboard: ATTENDANCE_KEYBOARD,
+  });
+  return jsonRes(result, result.ok ? 200 : 502);
 }
 
 // ?action=task-done-notify  { task_id } — the page marked a task done.
@@ -1864,6 +1888,7 @@ serve(runLogged("employee-bot", async (req, _log) => {
       if (action === "task-notify")      return await handleTaskNotify(req);
       if (action === "task-done-notify") return await handleTaskDoneNotify(req);
       if (action === "task-reminders")   return await handleTaskReminders();
+      if (action === "direct-message")   return await handleDirectMessage(req);
       if (action === "diagnose") {
         // One-shot diagnostic: ask Telegram what webhook is set, plus a
         // hash-only echo of our local secret so we can spot a mismatch
@@ -1904,10 +1929,10 @@ serve(runLogged("employee-bot", async (req, _log) => {
   }
 }, {
   scope: (req) => {
-    // Only the cron actions. The Telegram webhook (employee messages),
+    // The cron actions and direct-message. The Telegram webhook (employee messages),
     // publish, onboard and diagnose write no rows.
     const action = new URL(req.url).searchParams.get("action") ?? req.headers.get("x-action")
-    return action === "remind" || action === "confirm-opening" || action === "confirm-opening-followup" || action === "task-reminders" ? { action } : null
+    return action === "remind" || action === "confirm-opening" || action === "confirm-opening-followup" || action === "task-reminders" || action === "direct-message" ? { action } : null
   },
   judge: (out, _res, scope) => {
     const W = (e: string, m: string, d?: Record<string, unknown>) => [e, m, d] as [string, string, Record<string, unknown>?]
@@ -1918,10 +1943,12 @@ serve(runLogged("employee-bot", async (req, _log) => {
     if (failed > 0) warnings.push(W('remind.failed', `${failed} reminder DM(s) failed`, { failed }))
     if (out?.reason === 'no telegram') warnings.push(W('opening.no_telegram', 'opening employee has no Telegram id; confirmation not sent'))
     if (scope.action === 'confirm-opening' && out?.ok === true && out?.sent === 0 && !out?.reason) warnings.push(W('opening.send_fail', 'opening confirmation DM was not delivered'))
+    // A refused or rejected DM is a handled outcome: the code tells the watchdog it is not a crash.
+    const code = scope.action === 'direct-message' && out?.ok === false ? out?.error_code ?? 'direct_message_not_sent' : undefined
     return {
       status: out?.ok === true && warnings.length > 0 ? 'partial' : undefined,
       // Counts only: no employee names, chat ids or message text.
-      summary: { sent: out?.sent, failed: out?.failed, reminded: out?.reminded, alerted: out?.alerted, reason: typeof out?.reason === 'string' ? out.reason.slice(0, 60) : undefined },
+      summary: { sent: out?.sent, failed: out?.failed, reminded: out?.reminded, alerted: out?.alerted, reason: typeof out?.reason === 'string' ? out.reason.slice(0, 60) : undefined, code },
       warnings,
     }
   },
